@@ -20,7 +20,12 @@ pub struct CoreStatus {
     pub fps: u32,
     pub monitor: String,
     pub frames_encoded: u64,
+    /// Since the buffer started (for the log; the window shows `recent_dropped`).
     pub frames_dropped: u64,
+    /// Dropped within the replay window, i.e. in a clip saved now.
+    pub recent_dropped: u64,
+    /// Those drops include a visible hitch (`buffer::is_hitch`).
+    pub recent_hitch: bool,
     pub buffered_seconds: f64,
     pub last_clip: Option<PathBuf>,
     pub audio: bool,

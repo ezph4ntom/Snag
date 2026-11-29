@@ -70,6 +70,55 @@ pub struct Stats {
     pub frames_dropped: AtomicU64,
     /// Ticks where the screen hadn't changed (legit repeats, not drops).
     pub frames_unchanged: AtomicU64,
+    /// Drops per second of video, for what a clip saved now would contain.
+    pub recent: Mutex<RecentDrops>,
+}
+
+/// Drops per second of video (seconds since the session started), so the
+/// UI can count only the ones still inside the replay window and tell
+/// harmless single repeats from a visible hitch.
+#[derive(Default)]
+pub struct RecentDrops {
+    /// (second, frames dropped in it, longest run of missed ticks in it);
+    /// only seconds that had drops, oldest first.
+    seconds: std::collections::VecDeque<(u64, u32, u32)>,
+}
+
+impl RecentDrops {
+    /// More than any replay window (max 900 s) needs: a session that drops
+    /// every second keeps only the newest.
+    const KEEP: usize = 1024;
+
+    /// `missed` ticks in a row were filled with a repeat at `second`.
+    pub fn add(&mut self, second: u64, missed: u32) {
+        match self.seconds.back_mut() {
+            Some((s, n, run)) if *s == second => {
+                *n += missed;
+                *run = (*run).max(missed);
+            }
+            _ => self.seconds.push_back((second, missed, missed)),
+        }
+        while self.seconds.len() > Self::KEEP {
+            self.seconds.pop_front();
+        }
+    }
+
+    /// Frames dropped in the last `window` seconds before `now`, and whether
+    /// any of those seconds had a hitch (see `is_hitch`).
+    pub fn in_window(&self, now: u64, window: u64, fps: u32) -> (u64, bool) {
+        let from = now.saturating_sub(window);
+        self.seconds.iter().filter(|(s, ..)| *s >= from).fold((0, false), |(total, hitch), &(_, n, run)| {
+            (total + n as u64, hitch || is_hitch(n, run, fps))
+        })
+    }
+}
+
+/// Whether drops in one second are enough to see in the video: one picture
+/// held for 100 ms or more (a run of fps/10 missed ticks), or a fifth of the
+/// second's frames repeated (judder). Single repeats here and there aren't.
+pub fn is_hitch(dropped: u32, longest_run: u32, fps: u32) -> bool {
+    let fps = fps.max(1);
+    longest_run * 10 >= fps || dropped * 5 >= fps
 }
 
 /// Shared, read-only-ish view of a running session. The clip saver and the
@@ -117,6 +166,14 @@ impl Session {
         self.start_instant()
             .map(|s| s.elapsed().as_secs_f64().min(buffer_seconds as f64))
             .unwrap_or(0.0)
+    }
+
+    /// Frames dropped within the last `buffer_seconds` (what a clip saved
+    /// now would contain) and whether that includes a visible hitch.
+    pub fn recent_drops(&self, buffer_seconds: u32) -> (u64, bool) {
+        let Some(start) = self.start_instant() else { return (0, false) };
+        let recent = self.stats.recent.lock().unwrap_or_else(|e| e.into_inner());
+        recent.in_window(start.elapsed().as_secs(), buffer_seconds as u64, self.fps)
     }
 
     fn fail(&self, msg: String) {
@@ -452,6 +509,9 @@ fn pacer_main(
                 }
             }
             session.stats.frames_dropped.fetch_add(missed, Ordering::Relaxed);
+            let mut recent = session.stats.recent.lock().unwrap_or_else(|e| e.into_inner());
+            recent.add(tick / cfg.fps as u64, missed.min(u32::MAX as u64) as u32);
+            drop(recent);
             drops_this_window += missed;
             tick = due;
         }
@@ -620,4 +680,42 @@ fn audio_main(
 
 fn fmt_ms(d: Duration) -> String {
     format!("{} ms", d.as_millis())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_repeats_are_not_a_hitch() {
+        assert!(!is_hitch(1, 1, 60));
+        assert!(!is_hitch(5, 2, 60)); // a few scattered in one second
+        assert!(is_hitch(6, 6, 60)); // one picture held ~117 ms
+        assert!(is_hitch(12, 1, 60)); // a fifth of the second repeated
+        assert!(is_hitch(3, 3, 30));
+        assert!(!is_hitch(2, 2, 30));
+    }
+
+    #[test]
+    fn only_drops_inside_the_window_count() {
+        let mut r = RecentDrops::default();
+        r.add(10, 8); // a hitch at 0:10
+        r.add(100, 1);
+        r.add(100, 2); // same second: summed, longest run 2
+        assert_eq!(r.in_window(120, 120, 60), (11, true));
+        r.add(150, 1);
+        // At 2:30, 0:10 is older than 2:00: the hitch is gone from any clip.
+        assert_eq!(r.in_window(150, 120, 60), (4, false));
+        assert_eq!(r.in_window(400, 120, 60), (0, false));
+    }
+
+    #[test]
+    fn keeps_a_bounded_history() {
+        let mut r = RecentDrops::default();
+        for s in 0..5000 {
+            r.add(s, 1);
+        }
+        assert_eq!(r.seconds.len(), RecentDrops::KEEP);
+        assert_eq!(r.in_window(5000, 120, 60), (120, false));
+    }
 }

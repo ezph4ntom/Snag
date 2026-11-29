@@ -211,7 +211,10 @@ The core and UI talk over the UI's stdin/stdout, one JSON message per line
   to the wall clock (tick *n* is at `start + n/fps`). Each tick emits the
   newest frame, or repeats the last one if the screen didn't change. If the
   pacer is ever late, it fills the missed ticks (so timestamps stay
-  correct) and **logs them as dropped**.
+  correct) and **logs them as dropped**. The Live tab counts only the drops
+  still inside the replay window (`buffer::RecentDrops`, per second of
+  video), in amber only when one second has a visible hitch (`is_hitch`: a
+  picture held 100 ms or more, or a fifth of the second's frames repeated).
 * **Audio sync**: every captured audio packet carries the time it was
   played (the same performance-counter clock as the video ticks), so it's
   written at exactly the matching position. When nothing plays, Windows

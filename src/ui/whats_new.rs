@@ -26,6 +26,13 @@ pub struct Notes {
 /// Newest first. The top entry must be the current version (tested).
 pub const HISTORY: &[Notes] = &[
     Notes {
+        version: "0.7.16",
+        new: &[
+            "The dropped-frames count covers only what a clip saved now would hold, and turns amber only for a stutter you'd see. Hover it for details.",
+        ],
+        fixed: &["The Streamable \"Log in\" button text is centered."],
+    },
+    Notes {
         version: "0.7.15",
         new: &[],
         fixed: &[

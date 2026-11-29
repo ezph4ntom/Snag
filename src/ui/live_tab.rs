@@ -446,11 +446,19 @@ fn status_bar(ui: &mut egui::Ui, shared: &mut Shared, status: Option<&crate::app
         None => s.monitor.split_whitespace().next().unwrap_or("").to_string(),
     };
     let text = format!("{source} · {} · {} fps", s.resolution, s.fps);
-    let dropped = s.frames_dropped;
+    // Only drops still inside the replay window (what a clip saved now
+    // contains); amber only when they add up to a hitch you'd see.
+    let dropped = s.recent_dropped;
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if dropped > 0 {
-            ui.label(RichText::new(format!("{dropped} dropped")).color(c.warning.0))
-                .on_hover_text("Frames the recorder couldn't produce on time (see core.log)");
+            let window = fmt_duration(s.buffered_seconds);
+            let label = format!("{dropped} dropped");
+            let (text, tip) = if s.recent_hitch {
+                (RichText::new(label).color(c.warning.0), format!("A hitch in the last {window}: a clip saved now may stutter for a moment."))
+            } else {
+                (dim(shared, label), format!("Frames captured late in the last {window}. Each repeats the previous frame, so you won't notice them."))
+            };
+            ui.label(text).on_hover_text(tip);
         }
         ui.add(egui::Label::new(dim(shared, text)).truncate());
     });

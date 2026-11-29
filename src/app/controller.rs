@@ -943,6 +943,7 @@ impl Controller {
                 }
                 s.frames_encoded = ss.stats.frames_encoded.load(Ordering::Relaxed);
                 s.frames_dropped = ss.stats.frames_dropped.load(Ordering::Relaxed);
+                (s.recent_dropped, s.recent_hitch) = ss.recent_drops(self.settings.buffer_seconds);
                 s.audio = ss.audio;
                 if ss.audio {
                     let cap = crate::audio::mixer::capture_state();

@@ -1528,8 +1528,10 @@ impl LibraryTab {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let ready = !busy && self.login.email.contains('@') && !self.login.password.is_empty();
-                    let b = egui::Button::new(RichText::new("Log in").color(c.accent_text.0)).fill(c.accent.0).min_size(vec2(90.0, 30.0));
-                    if ui.add_enabled(ready, b).clicked() || (ready && enter) {
+                    // add_sized centers the text (a min_size alone leaves it on the left).
+                    let b = egui::Button::new(RichText::new("Log in").color(c.accent_text.0)).fill(c.accent.0);
+                    let clicked = ui.add_enabled_ui(ready, |ui| ui.add_sized(vec2(90.0, 30.0), b)).inner.clicked();
+                    if clicked || (ready && enter) {
                         submit = true;
                     }
                     if busy {
