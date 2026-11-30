@@ -210,7 +210,19 @@ pub struct VideoSettings {
     /// ratio). 0 = native resolution of the primary monitor.
     pub output_height: u32,
     pub fps: u32,
+    /// The H.264 bitrate. HEVC records at `encode::video_kbps` of it.
     pub bitrate_kbps: u32,
+    /// Record HEVC (smaller files) where the encoder can. A separate switch,
+    /// not more `EncoderKind`s: an older Snag can't read those (and would
+    /// set the whole settings file aside), while it just ignores this.
+    pub hevc: bool,
+}
+
+impl VideoSettings {
+    /// HEVC is on and this PC's encoder can do it.
+    pub fn use_hevc(&self, hardware: Option<&HardwareInfo>) -> bool {
+        self.hevc && hardware.is_some_and(|h| h.can_hevc(self.encoder))
+    }
 }
 
 impl Default for VideoSettings {
@@ -222,6 +234,7 @@ impl Default for VideoSettings {
             output_height: 1080,
             fps: 60,
             bitrate_kbps: 12_000,
+            hevc: false,
         }
     }
 }
@@ -248,6 +261,9 @@ pub struct AudioSettings {
     pub mic_device: String,
     /// 0..=2 (over 1 boosts a quiet mic).
     pub mic_volume: f32,
+    /// Also keep the PC's sound and the microphone on tracks of their own,
+    /// so the editor can change or drop your voice afterwards.
+    pub separate_tracks: bool,
 }
 
 impl Default for AudioSettings {
@@ -261,6 +277,7 @@ impl Default for AudioSettings {
             record_mic: true,
             mic_device: String::new(),
             mic_volume: 1.0,
+            separate_tracks: true,
         }
     }
 }
@@ -272,7 +289,9 @@ impl AudioSettings {
     /// Changes that need the replay buffer restarted (the rest is applied
     /// live, without losing what's buffered).
     pub fn needs_restart(&self, other: &AudioSettings) -> bool {
-        self.record_pc_audio != other.record_pc_audio || self.bitrate_kbps != other.bitrate_kbps
+        self.record_pc_audio != other.record_pc_audio
+            || self.bitrate_kbps != other.bitrate_kbps
+            || self.separate_tracks != other.separate_tracks
     }
 }
 

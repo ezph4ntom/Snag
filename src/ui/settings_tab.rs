@@ -302,7 +302,8 @@ impl SettingsTab {
         let theme = shared.theme.clone();
         let mut secs = shared.settings.buffer_seconds;
         let mut start = shared.settings.start_buffer_on_launch;
-        let kbps = shared.settings.video.bitrate_kbps;
+        let video = &shared.settings.video;
+        let kbps = crate::encode::video_kbps(video.bitrate_kbps, video.use_hevc(shared.settings.hardware.as_ref()));
         section(ui, shared, "Replay buffer", |ui| {
             ui.horizontal(|ui| {
                 super::widgets::label_w(ui, "Clip length", 110.0);

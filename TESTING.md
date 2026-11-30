@@ -45,6 +45,7 @@ key or combination (Esc cancels).
 - [ ] Clips include your voice (microphone) and Discord, even if Discord uses a different output device
 - [ ] Sound tab: untick "Whole PC audio", tick only some apps, and check the next clip has only those
 - [ ] Trimmer: pressing Play also plays the clip's sound
+- [ ] Trimmer: "Mute voice" on a clip you talk in, save it: your voice is gone, the game's sound isn't
 - [ ] Recording: **Ctrl+F9** starts a recording, **Ctrl+F9** again stops and saves it (also the Live tab button)
 - [ ] Settings > Recording > "Record my whole session": Snag records from the start; **Ctrl+F9** saves everything so far
 - [ ] Live tab: the preview looks sharp; "Hide preview" / "Enable preview" work

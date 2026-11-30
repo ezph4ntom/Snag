@@ -193,6 +193,7 @@ fn start(root: &Path) -> (Recorder, Ctx) {
     let source: SourceFactory = Box::new(move || Ok(Box::new(WgcSource::new(Source::Window(t), 1280, 720, false)?) as Box<dyn FrameSource>));
     let cfg = RecorderConfig {
         encoder: enc.kind,
+        hevc: false,
         width: 1280,
         height: 720,
         fps: 30,
@@ -202,6 +203,7 @@ fn start(root: &Path) -> (Recorder, Ctx) {
         session_dir: root.join("buffer"),
         gpu_upload: enc.gpu_upload,
         audio_bitrate_kbps: 128,
+        separate_audio: true,
     };
     let rec = Recorder::start(cfg, source, None).expect("recorder");
     let s = rec.session.clone();

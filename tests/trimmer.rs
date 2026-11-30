@@ -6,23 +6,84 @@
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use snag::audio::{AudioSource, AudioSourceFactory, BeepSource};
+use snag::audio::{AudioPacket, AudioSource, AudioSourceFactory, BeepSource, frames_from_100ns};
 use snag::buffer::clip::save_clip;
 use snag::buffer::source::{FrameSource, SyntheticSource};
 use snag::buffer::{Recorder, RecorderConfig, SourceFactory};
 use std::sync::Arc;
 
-use snag::trimmer::{EditJob, Output, Piece, TrimJob, TrimMode, effective_start, export, fast_join_problem, probe, trim};
+use snag::trimmer::filmstrip::Filmstrip;
+use snag::trimmer::{ClipProbe, EditJob, Mix, Output, Piece, TrimJob, TrimMode, effective_start, export, fast_join_problem, probe, trim};
 use snag::verify::verify_clip;
+
+/// The PC beeps once a second (for measuring sync) while the "microphone"
+/// hums quietly at 440 Hz all the time (too quiet to count as a beep).
+#[derive(Default)]
+struct BeepAndHum {
+    beep: BeepSource,
+    next: i64,
+}
+
+impl AudioSource for BeepAndHum {
+    fn poll(&mut self, out: &mut Vec<AudioPacket>, start: u64, now: u64) {
+        self.beep.poll(out, start, now);
+        let until = frames_from_100ns(now as i128 - start as i128) - 960;
+        if until <= self.next {
+            return;
+        }
+        let tone = |i: i64| HUM * (2.0 * std::f32::consts::PI * 440.0 * i.rem_euclid(48_000) as f32 / 48_000.0).sin();
+        let samples = (self.next..until).flat_map(|i| [tone(i); 2]).collect();
+        let qpc_100ns = start + (self.next as i128 * 10_000_000 / 48_000) as u64;
+        out.push(AudioPacket { qpc_100ns, samples, stream: 1, mic: true });
+        self.next = until;
+    }
+}
+
+const HUM: f32 = 0.02;
+
+/// What's on one audio track: how loud the hum is (1 = as recorded) and the
+/// loudest sample (a beep is 0.5).
+fn track(path: &std::path::Path, n: usize) -> (f32, f32) {
+    let out = std::process::Command::new(snag::paths::ffmpeg_exe())
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args(["-map", &format!("0:a:{n}"), "-af", "pan=mono|c0=c0", "-ar", "48000", "-f", "f32le", "-"])
+        .output()
+        .unwrap();
+    let s: Vec<f32> = out.stdout.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    // Every 100 ms; the middle value ignores the beeps and the silence at
+    // the start of a recording.
+    let mut levels: Vec<f32> = s[4800..]
+        .as_chunks::<4800>()
+        .0
+        .iter()
+        .map(|c| {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (i, v) in c.iter().enumerate() {
+                let a = 2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0;
+                re += *v as f64 * a.cos();
+                im += *v as f64 * a.sin();
+            }
+            ((re * re + im * im).sqrt() * 2.0 / c.len() as f64) as f32 / HUM
+        })
+        .collect();
+    levels.sort_by(f32::total_cmp);
+    (levels[levels.len() / 2], s.iter().fold(0.0, |m: f32, v| m.max(v.abs())))
+}
 
 /// Records a 4-second barcoded clip (60 fps, beeping sound) into `root`.
 fn record_clip(root: &std::path::Path, session: &str, w: u32, h: u32) -> std::path::PathBuf {
+    record(root, session, w, h, false, false)
+}
+
+fn record(root: &std::path::Path, session: &str, w: u32, h: u32, hevc: bool, separate_audio: bool) -> std::path::PathBuf {
     let probes = snag::encode::detect::probe_all();
     let enc = probes.iter().find(|p| p.works).expect("an encoder");
     let source: SourceFactory = Box::new(move || Ok(Box::new(SyntheticSource::new(w, h)) as Box<dyn FrameSource>));
     let rec = Recorder::start(
         RecorderConfig {
             encoder: enc.kind,
+            hevc,
             width: w,
             height: h,
             fps: 60,
@@ -32,9 +93,13 @@ fn record_clip(root: &std::path::Path, session: &str, w: u32, h: u32) -> std::pa
             session_dir: root.join(session),
             gpu_upload: enc.gpu_upload,
             audio_bitrate_kbps: 160,
+            separate_audio,
         },
         source,
-        Some(Box::new(|| Box::new(BeepSource::default()) as Box<dyn AudioSource>) as AudioSourceFactory),
+        Some(Box::new(move || match separate_audio {
+            true => Box::new(BeepAndHum::default()) as Box<dyn AudioSource>,
+            false => Box::new(BeepSource::default()) as Box<dyn AudioSource>,
+        }) as AudioSourceFactory),
     )
     .unwrap();
     let t0 = Instant::now();
@@ -72,7 +137,7 @@ fn fast_and_precise_trims_are_frame_exact() {
     assert_eq!(p.audio_tracks, 1);
     {
         use std::io::Read;
-        let mut child = snag::trimmer::audio::spawn_decoder(&clip, p.audio_seek_time(60)).unwrap();
+        let mut child = snag::trimmer::audio::spawn_decoder(&clip, p.audio_seek_time(60), false).unwrap();
         let mut bytes = vec![0u8; 48_000 / 10 * 8];
         child.stdout.take().unwrap().read_exact(&mut bytes).unwrap();
         let _ = child.kill();
@@ -81,7 +146,7 @@ fn fast_and_precise_trims_are_frame_exact() {
         let onset = left.iter().position(|v| v.abs() > 0.05).expect("a beep in the first 100 ms");
         println!("preview audio: beep at {:.1} ms after frame 60", onset as f64 / 48.0);
         assert!(onset < 48 * 25, "preview sound starts {:.1} ms late", onset as f64 / 48.0);
-        let player = snag::trimmer::audio::AudioPlayer::start(&clip, p.audio_seek_time(0), Instant::now(), 0.0);
+        let player = snag::trimmer::audio::AudioPlayer::start(&clip, p.audio_seek_time(0), Instant::now(), 0.0, None);
         std::thread::sleep(Duration::from_millis(1500));
         let played = player.frames_played.load(std::sync::atomic::Ordering::Relaxed);
         player.stop_and_wait();
@@ -102,7 +167,7 @@ fn fast_and_precise_trims_are_frame_exact() {
 
     let (start, end) = (75usize, 200usize);
     for mode in [TrimMode::Precise, TrimMode::Fast] {
-        let job = TrimJob { start, end, mode, output: Output::NewFile, encoder: enc.kind };
+        let job = TrimJob { start, end, mode, output: Output::NewFile, encoder: enc.kind, hevc_ok: enc.hevc, mix: Mix::default() };
         let out = trim(&p, &job, &|_| {}, &AtomicBool::new(false)).unwrap();
         let r = verify_clip(&out, true, None).unwrap();
         println!("{mode:?}: {}", r.summary());
@@ -122,7 +187,15 @@ fn fast_and_precise_trims_are_frame_exact() {
     }
 
     // Overwrite mode replaces the original in place.
-    let job = TrimJob { start: 120, end: 179, mode: TrimMode::Fast, output: Output::Overwrite, encoder: enc.kind };
+    let job = TrimJob {
+        start: 120,
+        end: 179,
+        mode: TrimMode::Fast,
+        output: Output::Overwrite,
+        encoder: enc.kind,
+        hevc_ok: enc.hevc,
+        mix: Mix::default(),
+    };
     let out = trim(&p, &job, &|_| {}, &AtomicBool::new(false)).unwrap();
     assert_eq!(out, clip);
     assert_eq!(mtime(&clip), original_mtime, "overwriting keeps the clip's date");
@@ -147,7 +220,7 @@ fn editor_joins_pieces_and_clips() {
     let first_b = verify_clip(&b.path, true, None).unwrap().first_code.unwrap();
     let piece = |p: &Arc<snag::trimmer::ClipProbe>, start, end| Piece { probe: p.clone(), start, end };
     let run = |pieces: Vec<Piece>, mode, separate| {
-        let job = EditJob { pieces, mode, separate, encoder: enc };
+        let job = EditJob { pieces, mode, separate, encoder: enc, hevc_ok: false, mix: Mix::default() };
         export(&job, &|_| {}, &std::sync::atomic::AtomicBool::new(false))
     };
 
@@ -179,7 +252,7 @@ fn editor_joins_pieces_and_clips() {
     // 3. Clips of different sizes: Fast refuses, Precise fits the second one
     //    into the first one's 1280x720 and starts exactly on frame 75.
     let mixed = vec![piece(&a, 75, 134), piece(&small, 0, 59)];
-    assert!(fast_join_problem(&mixed).is_some());
+    assert!(fast_join_problem(&mixed, Mix::default()).is_some());
     assert!(run(mixed.clone(), TrimMode::Fast, false).is_err());
     let out = run(mixed, TrimMode::Precise, false).unwrap();
     let p = probe(&out[0]).unwrap();
@@ -212,6 +285,171 @@ fn editor_joins_pieces_and_clips() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+#[ignore = "needs ffmpeg and ~20 seconds; run with --ignored"]
+fn separate_tracks_can_be_changed_afterwards() {
+    snag::logging::init("test-tracks");
+    let probes = snag::encode::detect::probe_all();
+    let enc = probes.iter().find(|p| p.works).expect("an encoder").kind;
+    let root = std::env::temp_dir().join(format!("snag-tracks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let clip = Arc::new(probe(&record(&root, "a", 1280, 720, false, true)).unwrap());
+    let other = Arc::new(probe(&record(&root, "b", 1280, 720, false, true)).unwrap());
+    let plain = Arc::new(probe(&record_clip(&root, "c", 1280, 720)).unwrap());
+    let first = verify_clip(&clip.path, true, None).unwrap();
+    println!("recorded: {}", first.summary());
+    assert!(first.is_ok() && first.worst_av_offset_ms().abs() < 25.0 && first.av_offsets_ms.len() >= 3, "{}", first.summary());
+    assert!(clip.separate_audio && !plain.separate_audio, "{:?}", clip.audio_formats);
+    assert_eq!((clip.audio_tracks, plain.audio_tracks), (3, 1));
+    let near = |v: f32, want: f32| (v - want).abs() < 0.15;
+    let (beep, quiet) = (|v: f32| v > 0.35, |v: f32| v < 0.06);
+    // Everything, only the PC (no hum), only the microphone (no beeps).
+    let t: Vec<_> = (0..3).map(|n| track(&clip.path, n)).collect();
+    println!("tracks (hum, peak): {t:?}");
+    assert!(near(t[0].0, 1.0) && beep(t[0].1));
+    assert!(near(t[1].0, 0.0) && beep(t[1].1));
+    assert!(near(t[2].0, 1.0) && quiet(t[2].1));
+
+    // The preview decodes the PC and the microphone side by side.
+    {
+        use std::io::Read;
+        let mut child = snag::trimmer::audio::spawn_decoder(&clip.path, clip.audio_seek_time(60), true).unwrap();
+        let mut bytes = vec![0u8; 48_000 / 10 * 16];
+        child.stdout.take().unwrap().read_exact(&mut bytes).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let s: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        let onset = s.as_chunks::<4>().0.iter().position(|f| f[0].abs() > 0.05).expect("a beep on the PC's track");
+        assert!(onset < 48 * 25, "starts {:.1} ms late", onset as f64 / 48.0);
+        assert!(s.as_chunks::<4>().0.iter().all(|f| f[2].abs() < 0.06), "no beep on the microphone's");
+        let player = snag::trimmer::audio::AudioPlayer::start(&clip.path, clip.audio_seek_time(0), Instant::now(), 0.0, Some(Mix::default()));
+        std::thread::sleep(Duration::from_millis(1200));
+        let played = player.frames_played.load(std::sync::atomic::Ordering::Relaxed);
+        player.stop_and_wait();
+        assert!(played > 38_000, "preview player fed only {played} frames");
+    }
+
+    let same = Mix::default();
+    let run = |pieces: Vec<Piece>, mode, mix| {
+        let job = EditJob { pieces, mode, separate: false, encoder: enc, hevc_ok: false, mix };
+        export(&job, &|_| {}, &AtomicBool::new(false)).unwrap().remove(0)
+    };
+    let piece = |p: &Arc<ClipProbe>, start, end| Piece { probe: p.clone(), start, end };
+    for mode in [TrimMode::Fast, TrimMode::Precise] {
+        // Volumes untouched: all three tracks stay, still changeable.
+        let out = run(vec![piece(&clip, 60, 179)], mode, same);
+        let (r, p) = (verify_clip(&out, true, None).unwrap(), probe(&out).unwrap());
+        println!("{mode:?} unchanged: {}", r.summary());
+        assert!(r.is_ok() && r.frames == 120, "{}", r.summary());
+        assert!(p.separate_audio && near(track(&out, 2).0, 1.0) && quiet(track(&out, 2).1));
+
+        // The voice left out: one track, beeps in sync, no hum anywhere.
+        let out = run(vec![piece(&clip, 60, 179)], mode, Mix { mic: 0.0, ..same });
+        let (r, p) = (verify_clip(&out, true, None).unwrap(), probe(&out).unwrap());
+        println!("{mode:?} no voice: {} {:?}", r.summary(), track(&out, 0));
+        assert!(r.is_ok() && r.frames == 120 && r.first_code == first.first_code.map(|c| c + 60), "{}", r.summary());
+        assert!((r.audio_seconds.unwrap() - 2.0).abs() < 0.1, "{}", r.summary());
+        assert!(r.worst_av_offset_ms().abs() < 25.0 && !r.av_offsets_ms.is_empty(), "{}", r.summary());
+        assert_eq!((p.audio_tracks, p.separate_audio), (1, false), "the voice's own track is gone too");
+        assert!(near(track(&out, 0).0, 0.0) && beep(track(&out, 0).1));
+        assert_eq!(title(&out), "Test Game");
+        if mode == TrimMode::Fast {
+            assert_eq!(p.video_format, clip.video_format);
+            assert!(p.bitrate_kbps() < clip.bitrate_kbps(), "the video was copied, not re-encoded");
+        }
+
+        // Only the voice, twice as loud.
+        let out = run(vec![piece(&clip, 60, 179)], mode, Mix { pc: 0.0, mic: 2.0 });
+        println!("{mode:?} voice x2: {:?}", track(&out, 0));
+        assert!((track(&out, 0).0 - 2.0).abs() < 0.3 && track(&out, 0).1 < 0.12);
+
+        // Two clips with separate tracks: still separate after joining.
+        let out = run(vec![piece(&clip, 0, 59), piece(&other, 60, 119)], mode, same);
+        let (r, p) = (verify_clip(&out, true, None).unwrap(), probe(&out).unwrap());
+        println!("{mode:?} joined: {}", r.summary());
+        assert!(p.separate_audio && r.frames == 120 && r.timing_errors.is_empty(), "{}", r.summary());
+        assert!(near(track(&out, 1).0, 0.0) && near(track(&out, 2).0, 1.0));
+
+        // ...joined with one that only has the mix: one track with it all.
+        let out = run(vec![piece(&clip, 0, 59), piece(&plain, 60, 119)], mode, same);
+        let (r, p) = (verify_clip(&out, true, None).unwrap(), probe(&out).unwrap());
+        println!("{mode:?} joined with a one-track clip: {}", r.summary());
+        assert_eq!((p.audio_tracks, p.separate_audio, r.frames), (1, false, 120));
+        assert!(r.worst_av_offset_ms().abs() < 30.0, "{}", r.summary());
+        // ...and with the voice left out of the part that has it.
+        let out = run(vec![piece(&clip, 0, 59), piece(&plain, 60, 119)], mode, Mix { mic: 0.0, ..same });
+        let (r, p) = (verify_clip(&out, true, None).unwrap(), probe(&out).unwrap());
+        println!("{mode:?} joined, no voice: {}", r.summary());
+        assert_eq!((p.audio_tracks, r.frames), (1, 120));
+        assert!(r.worst_av_offset_ms().abs() < 30.0 && near(track(&out, 0).0, 0.0), "{}", r.summary());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+#[ignore = "needs a hardware HEVC encoder and ~10 seconds; run with --ignored"]
+fn hevc_clips_record_and_edit() {
+    snag::logging::init("test-hevc");
+    let probes = snag::encode::detect::probe_all();
+    let enc = probes.iter().find(|p| p.works).expect("an encoder");
+    if !enc.hevc {
+        println!("SKIPPED: {} can't do HEVC here", enc.kind.label());
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("snag-hevc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let clip = Arc::new(probe(&record(&root, "a", 1280, 720, true, false)).unwrap());
+    let h264 = Arc::new(probe(&record_clip(&root, "b", 1280, 720)).unwrap());
+    let r = verify_clip(&clip.path, true, None).unwrap();
+    println!("recorded: {} ({})", r.summary(), clip.video_format);
+    assert!(r.is_ok() && r.worst_av_offset_ms().abs() < 25.0, "{}", r.summary());
+    assert!(clip.is_hevc() && !h264.is_hevc());
+    assert_eq!(clip.keyframes[..3], [0, 60, 120], "keyframe every second");
+    assert_eq!(tag(&clip.path), "hvc1");
+    let first = r.first_code.unwrap();
+    let run = |pieces: Vec<Piece>, mode, hevc_ok| {
+        let job = EditJob { pieces, mode, separate: false, encoder: enc.kind, hevc_ok, mix: Mix::default() };
+        export(&job, &|_| {}, &AtomicBool::new(false)).map(|mut v| v.remove(0))
+    };
+    let piece = |p: &Arc<ClipProbe>, start, end| Piece { probe: p.clone(), start, end };
+    for (mode, start, hevc_ok, stays) in [
+        (TrimMode::Fast, 60, true, true),
+        (TrimMode::Precise, 75, true, true),
+        // No HEVC encoder (another PC): a precise trim makes it H.264.
+        (TrimMode::Precise, 75, false, false),
+    ] {
+        let out = run(vec![piece(&clip, start, 150)], mode, hevc_ok).unwrap();
+        let (r, p) = (verify_clip(&out, true, None).unwrap(), probe(&out).unwrap());
+        println!("{mode:?}: {} ({})", r.summary(), p.video_format);
+        assert!(r.is_ok() && r.frames == 151 - start && r.first_code == Some(first + start as u32), "{}", r.summary());
+        assert_eq!(p.is_hevc(), stays);
+        assert_eq!(tag(&out), if stays { "hvc1" } else { "avc1" });
+    }
+    // Two pieces of it join losslessly; with an H.264 clip only in Precise.
+    let out = run(vec![piece(&clip, 0, 59), piece(&clip, 120, 179)], TrimMode::Fast, true).unwrap();
+    let r = verify_clip(&out, true, None).unwrap();
+    println!("joined: {}", r.summary());
+    assert!(r.frames == 120 && r.timing_errors.is_empty() && r.unreadable_frames.is_empty(), "{}", r.summary());
+    assert_eq!(tag(&out), "hvc1");
+    let mixed = vec![piece(&h264, 0, 59), piece(&clip, 0, 59)];
+    assert!(run(mixed.clone(), TrimMode::Fast, true).is_err());
+    let out = run(mixed, TrimMode::Precise, true).unwrap();
+    let (r, p) = (verify_clip(&out, false, None).unwrap(), probe(&out).unwrap());
+    println!("joined with H.264: {} ({})", r.summary(), p.video_format);
+    assert!(!p.is_hevc() && p.frame_count() == 120, "like the first clip");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The video's codec tag ("hvc1", "avc1").
+fn tag(path: &std::path::Path) -> String {
+    let out = std::process::Command::new(snag::paths::ffprobe_exe())
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_tag_string", "-of", "default=nw=1:nk=1"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 /// The file's title tag (the game it came from).
 fn title(path: &std::path::Path) -> String {
     let out = std::process::Command::new(snag::paths::ffprobe_exe())
@@ -220,4 +458,67 @@ fn title(path: &std::path::Path) -> String {
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Every timeline picture shows the frame it says, for a short clip (one
+/// ffmpeg run) and a long one (a seek per picture), and stopping lets go of
+/// the file.
+#[test]
+#[ignore = "needs ffmpeg and ~10 seconds; run with --ignored"]
+fn timeline_pictures_show_their_moment() {
+    let root = std::env::temp_dir().join(format!("snag-film-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    for secs in [8, 130] {
+        // 10 fps, a keyframe every second.
+        let clip = root.join(format!("{secs}.mp4"));
+        let ffmpeg = || std::process::Command::new(snag::paths::ffmpeg_exe());
+        let ok = ffmpeg()
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", &format!("testsrc2=s=320x180:r=10:d={secs},hue=H=t/9")])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "10", "-keyint_min", "10", "-sc_threshold", "0", "-bf", "0", "-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let probe = Arc::new(probe(&clip).unwrap());
+        assert_eq!(probe.keyframes.len(), secs);
+
+        let t0 = Instant::now();
+        let film = Filmstrip::start(probe.clone(), || {});
+        while film.running() {
+            assert!(t0.elapsed() < Duration::from_secs(60), "never finished");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut thumbs = film.take();
+        println!("{secs} s clip: {} pictures in {:?}", thumbs.len(), t0.elapsed());
+        thumbs.sort_by_key(|t| t.frame);
+        assert_eq!(thumbs.len(), secs.min(40));
+        assert!(thumbs.windows(2).all(|w| w[0].frame < w[1].frame));
+
+        // Every frame, decoded the plain way at the same size.
+        let (w, h) = (thumbs[0].width as usize, thumbs[0].height as usize);
+        let all = ffmpeg()
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(&clip)
+            .args(["-vf", &format!("scale={w}:{h}:flags=area"), "-fps_mode", "passthrough", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
+            .output()
+            .unwrap()
+            .stdout;
+        let frames: Vec<&[u8]> = all.chunks_exact(w * h * 4).collect();
+        assert_eq!(frames.len(), secs * 10);
+        for t in &thumbs {
+            assert!(probe.keyframes.contains(&t.frame));
+            assert_eq!(t.rgba.len(), w * h * 4);
+            let diff = |f: &[u8]| t.rgba.iter().zip(f).map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>();
+            let best = (0..frames.len()).min_by_key(|&i| diff(frames[i])).unwrap();
+            assert_eq!(best, t.frame, "the picture of frame {} shows frame {best}", t.frame);
+        }
+
+        // Stopped early, the clip can be replaced right away.
+        let mut film = Filmstrip::start(probe.clone(), || {});
+        std::thread::sleep(Duration::from_millis(60));
+        film.stop_and_wait();
+        assert!(!film.running());
+        std::fs::remove_file(&clip).expect("ffmpeg still holds the clip");
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

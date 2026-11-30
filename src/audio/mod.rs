@@ -22,6 +22,12 @@ pub mod process;
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
 
+/// The sound tracks of a clip recorded with "separate tracks", in order.
+/// Players and websites play the first one, the whole mix; the editor uses
+/// the other two to change or drop your voice afterwards. The names are
+/// written into the file (that's how the editor knows the layout).
+pub const TRACK_NAMES: [&str; 3] = ["All sound", "PC sound", "Microphone"];
+
 /// Captured audio: interleaved stereo f32 samples (`samples.len() / 2`
 /// frames), the first of which was played at `qpc_100ns`.
 pub struct AudioPacket {
@@ -30,6 +36,8 @@ pub struct AudioPacket {
     /// Which source this came from when several are mixed (packets of one
     /// stream are contiguous; see `mixer::MixBuffer`).
     pub stream: u32,
+    /// From the microphone (else: sound the PC played).
+    pub mic: bool,
 }
 
 pub trait AudioSource: Send {
@@ -93,6 +101,7 @@ impl AudioSource for BeepSource {
             qpc_100ns: start_100ns + (self.next as i128 * 10_000_000 / rate as i128) as u64,
             samples,
             stream: 0,
+            mic: false,
         });
         self.next = until;
     }

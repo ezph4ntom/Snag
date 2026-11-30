@@ -321,6 +321,7 @@ impl AudioSource for MixSource {
                     }
                 }
                 p.stream = c.stream;
+                p.mic = c.key.starts_with("mic:");
                 out.push(p);
             }
         }
@@ -338,7 +339,7 @@ impl Drop for MixSource {
 /// A source turned up past 100 %: everything gets `gain` times louder, but
 /// peaks that would go past full scale are rounded off (a soft knee from
 /// 80 %, about -2 dB) instead of clipping harshly.
-fn boost(v: f32, gain: f32) -> f32 {
+pub fn boost(v: f32, gain: f32) -> f32 {
     const KNEE: f32 = 0.8;
     let x = v * gain;
     let a = x.abs();
@@ -410,8 +411,80 @@ impl MixBuffer {
     }
 }
 
+/// The sound being recorded, on the recording's timeline: one mix of
+/// everything or, with separate tracks, that mix, the PC's sound alone and
+/// the microphone alone (`audio::TRACK_NAMES`).
+pub struct TrackMixer {
+    all: MixBuffer,
+    /// PC sound, microphone.
+    parts: Option<[MixBuffer; 2]>,
+    scratch: [Vec<f32>; 3],
+}
+
+impl TrackMixer {
+    pub fn new(base: i64, separate: bool) -> TrackMixer {
+        TrackMixer {
+            all: MixBuffer::new(base),
+            parts: separate.then(|| [MixBuffer::new(base), MixBuffer::new(base)]),
+            scratch: Default::default(),
+        }
+    }
+
+    pub fn base(&self) -> i64 {
+        self.all.base()
+    }
+
+    /// Adds a packet whose first frame belongs at timeline frame `pos`.
+    /// Returns how many frames arrived too late to be used.
+    pub fn add(&mut self, p: &AudioPacket, pos: i64) -> i64 {
+        if let Some(parts) = &mut self.parts {
+            parts[p.mic as usize].add(p.stream, pos, &p.samples);
+        }
+        self.all.add(p.stream, pos, &p.samples)
+    }
+
+    /// Hands out every frame before `target`, the tracks side by side
+    /// (stereo, or six channels: each track's left and right).
+    pub fn take_until(&mut self, target: i64, out: &mut Vec<f32>) {
+        let Some([pc, mic]) = &mut self.parts else { return self.all.take_until(target, out) };
+        let [a, b, c] = &mut self.scratch;
+        self.all.take_until(target, a);
+        pc.take_until(target, b);
+        mic.take_until(target, c);
+        out.clear();
+        out.reserve(a.len() * 3);
+        for i in (0..a.len()).step_by(CHANNELS) {
+            for track in [&*a, &*b, &*c] {
+                out.extend_from_slice(&track[i..i + CHANNELS]);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn separate_tracks_hold_the_mix_the_pc_and_the_mic() {
+        let packet = |mic: bool, v: f32| AudioPacket { qpc_100ns: 0, samples: tone(10, v), stream: mic as u32, mic };
+        let mut out = Vec::new();
+        let mut t = TrackMixer::new(0, true);
+        t.add(&packet(false, 0.25), 0);
+        t.add(&packet(true, 0.5), 5);
+        t.take_until(15, &mut out);
+        assert_eq!(out.len(), 15 * 6);
+        assert_eq!(out[..6], [0.25, 0.25, 0.25, 0.25, 0.0, 0.0], "only the PC");
+        assert_eq!(out[5 * 6..6 * 6], [0.75, 0.75, 0.25, 0.25, 0.5, 0.5], "both");
+        assert_eq!(out[12 * 6..13 * 6], [0.5, 0.5, 0.0, 0.0, 0.5, 0.5], "only the microphone");
+        assert_eq!(t.base(), 15);
+        // Off: one stereo mix, as before.
+        let mut t = TrackMixer::new(0, false);
+        t.add(&packet(false, 0.25), 0);
+        t.add(&packet(true, 0.5), 5);
+        t.take_until(15, &mut out);
+        assert_eq!(out.len(), 15 * 2);
+        assert_eq!(out[5 * 2], 0.75);
+    }
 
     #[test]
     fn boost_is_louder_but_never_past_full_scale() {

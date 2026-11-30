@@ -109,14 +109,15 @@ pub const ENTRIES: &[Entry] = &[
         hit: Hit::SoundRecording,
         tab: "Sound",
         title: "Sound recording",
-        keywords: "sound audio record sound pc audio game audio quality bitrate aac kbps mute no sound",
+        keywords: "sound audio record sound pc audio game audio quality bitrate aac kbps mute no sound separate tracks track",
     },
     Entry {
         hit: Hit::SoundSources,
         tab: "Sound",
         title: "Sound sources",
         keywords: "microphone mic voice discord spotify music apps app per app game audio output outputs device devices \
-                   headset headphones speakers whole pc volume mixer levels sources chat",
+                   headset headphones speakers whole pc volume mixer levels sources chat \
+                   separate track tracks",
     },
     Entry {
         hit: Hit::QualityHardware,
@@ -129,7 +130,8 @@ pub const ENTRIES: &[Entry] = &[
         hit: Hit::QualityPreset,
         tab: "Quality",
         title: "Quality preset",
-        keywords: "preset quality balanced performance recommended auto tune lag fps drops smooth best",
+        keywords: "preset quality balanced performance recommended auto tune lag fps drops smooth best hevc h265 265 codec \
+                   smaller files file size space disk",
     },
     Entry {
         hit: Hit::QualityManual,
@@ -241,6 +243,9 @@ mod tests {
         assert_eq!(first("keybind"), Hit::Settings(SettingsSection::Hotkeys));
         assert_eq!(first("mic"), Hit::SoundSources);
         assert_eq!(first("discord"), Hit::SoundSources);
+        assert_eq!(first("separate tracks"), Hit::SoundRecording);
+        assert_eq!(first("hevc"), Hit::QualityPreset);
+        assert_eq!(first("h.265"), Hit::QualityPreset);
         assert_eq!(first("dark mode"), Hit::Theme);
         assert_eq!(first("where are my clips"), Hit::Settings(SettingsSection::Folders));
         assert_eq!(first("clip length"), Hit::Settings(SettingsSection::Buffer));

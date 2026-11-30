@@ -1500,9 +1500,8 @@ impl LibraryTab {
             ui.add_space(12.0);
             if !self.login.expanded {
                 let b = egui::Button::new(RichText::new("Log in with Streamable").color(c.accent_text.0).strong())
-                    .fill(c.accent.0)
-                    .min_size(vec2(ui.available_width(), 36.0));
-                if ui.add(b).clicked() {
+                    .fill(c.accent.0);
+                if ui.add_sized(vec2(ui.available_width(), 36.0), b).clicked() {
                     self.login.expanded = true;
                 }
             } else {

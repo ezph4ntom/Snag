@@ -81,6 +81,7 @@ fn run(
     let rec = Recorder::start(
         RecorderConfig {
             encoder,
+            hevc: std::env::var_os("SNAG_TEST_HEVC").is_some(),
             width,
             height,
             fps: FPS,
@@ -90,6 +91,7 @@ fn run(
             session_dir: root.join("session"),
             gpu_upload,
             audio_bitrate_kbps: 160,
+            separate_audio: true,
         },
         source,
         Some(audio),

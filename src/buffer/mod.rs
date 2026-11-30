@@ -47,9 +47,12 @@ use source::{FrameSource, Produced};
 #[derive(Clone, Debug)]
 pub struct RecorderConfig {
     pub encoder: EncoderKind,
+    /// Record HEVC instead of H.264.
+    pub hevc: bool,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// What the encoder gets (see `encode::video_kbps` for HEVC).
     pub bitrate_kbps: u32,
     pub buffer_seconds: u32,
     pub segment_seconds: u32,
@@ -57,8 +60,11 @@ pub struct RecorderConfig {
     pub session_dir: PathBuf,
     /// See `EncoderConfig::gpu_upload`.
     pub gpu_upload: bool,
-    /// AAC bitrate when recording audio.
+    /// AAC bitrate (per track) when recording audio.
     pub audio_bitrate_kbps: u32,
+    /// Record the PC's sound and the microphone as tracks of their own too
+    /// (see `audio::TRACK_NAMES`).
+    pub separate_audio: bool,
 }
 
 /// Counters the UI and logs show. All monotonic since session start.
@@ -130,6 +136,7 @@ pub struct Session {
     pub width: u32,
     pub height: u32,
     pub encoder: EncoderKind,
+    pub hevc: bool,
     pub stats: Stats,
     /// HMONITOR currently captured (0 for synthetic sources).
     pub monitor: AtomicIsize,
@@ -221,6 +228,7 @@ impl Recorder {
             width: cfg.width,
             height: cfg.height,
             encoder: cfg.encoder,
+            hevc: cfg.hevc,
             stats: Stats::default(),
             monitor: AtomicIsize::new(0),
             waiting: AtomicBool::new(false),
@@ -394,6 +402,7 @@ fn pacer_main(
 
     let enc_cfg = EncoderConfig {
         kind: cfg.encoder,
+        hevc: cfg.hevc,
         width: w,
         height: h,
         fps: cfg.fps,
@@ -405,6 +414,7 @@ fn pacer_main(
         gpu_upload: cfg.gpu_upload,
         audio: make_audio.is_some(),
         audio_bitrate_kbps: cfg.audio_bitrate_kbps,
+        separate_audio: cfg.separate_audio,
     };
     let mut encoder = crate::encode::create_encoder(&enc_cfg)?;
 
@@ -417,8 +427,8 @@ fn pacer_main(
             // Captured frames reach the encoder `latency_ticks` late; delay the
             // audio by the same amount so sound lines up with the picture.
             let delay = source.latency_ticks() as i64 * crate::audio::SAMPLE_RATE as i64 / cfg.fps as i64;
-            let (s, stop) = (session.clone(), audio_stop.clone());
-            Some(std::thread::Builder::new().name("audio".into()).spawn(move || audio_main(sink, make, &s, &stop, delay))?)
+            let (s, stop, separate) = (session.clone(), audio_stop.clone(), cfg.separate_audio);
+            Some(std::thread::Builder::new().name("audio".into()).spawn(move || audio_main(sink, make, &s, &stop, delay, separate))?)
         }
         _ => None,
     };
@@ -596,7 +606,7 @@ impl Drop for StopOnDrop {
 /// Timeline frame `n` (audio frame = one stereo sample pair) is at
 /// `start + n / 48000 s`, exactly like video frame `k` is at `start + k/fps`.
 /// Each captured packet is mixed in at the position its timestamp says (all
-/// sources add up; see `audio::mixer::MixBuffer`), and the mix is handed to
+/// sources add up; see `audio::mixer::TrackMixer`), and the mix is handed to
 /// the encoder up to 50 ms behind real time, so packets that arrive a little
 /// late still fit. Gaps (nothing playing) are silence.
 fn audio_main(
@@ -605,6 +615,7 @@ fn audio_main(
     session: &Arc<Session>,
     stop: &AtomicBool,
     delay_frames: i64,
+    separate: bool,
 ) {
     // Hand audio over 50 ms behind real time. Audio must never trail the
     // video by ~100 ms or more: ffmpeg would then pause reading video.
@@ -640,7 +651,7 @@ fn audio_main(
         std::thread::sleep(Duration::from_millis(2));
     };
 
-    let mut mix = crate::audio::mixer::MixBuffer::new(preroll);
+    let mut mix = crate::audio::mixer::TrackMixer::new(preroll, separate);
     let mut out = Vec::new();
     let mut late_frames: i64 = 0;
     let mut last_late_log = Instant::now();
@@ -651,7 +662,7 @@ fn audio_main(
             source.poll(&mut packets, start, now);
             for p in packets.drain(..) {
                 let pos = frames_from_100ns(p.qpc_100ns as i128 - start as i128) + delay_frames;
-                late_frames += mix.add(p.stream, pos, &p.samples);
+                late_frames += mix.add(&p, pos);
             }
             if mix.base() < preroll + 48_000 {
                 // The first 0.5 s of capture overlaps the silence preroll by

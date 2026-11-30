@@ -26,6 +26,18 @@ pub struct Notes {
 /// Newest first. The top entry must be the current version (tested).
 pub const HISTORY: &[Notes] = &[
     Notes {
+        version: "0.8.0",
+        new: &[
+            "Editor: pictures along the timeline, to find a moment at a glance.",
+            "Your microphone gets its own track: lower or mute your voice (or the PC's sound) in the editor, after recording. Works on clips recorded from now on.",
+            "Smaller files (HEVC): clips take about a quarter less space. Off until you turn it on in Quality.",
+        ],
+        fixed: &[
+            "Editor: times just under a full minute no longer read like \"09:60.000\".",
+            "The first-run \"Log in with Streamable\" button text is centered.",
+        ],
+    },
+    Notes {
         version: "0.7.16",
         new: &[
             "The dropped-frames count covers only what a clip saved now would hold, and turns amber only for a stutter you'd see. Hover it for details.",

@@ -36,6 +36,9 @@ pub struct HardwareInfo {
     pub encoders: Vec<EncoderKind>,
     /// Encoders whose lighter D3D11 frame-upload path also passed.
     pub gpu_upload: Vec<EncoderKind>,
+    /// Encoders that can also do HEVC. `None`: never looked (detected by
+    /// 0.7.16 or older, or that version rewrote the settings), so look again.
+    pub hevc: Option<Vec<EncoderKind>>,
     pub cpu_threads: u32,
     pub ram_gb: f32,
     pub monitors: Vec<MonitorSummary>,
@@ -48,7 +51,12 @@ pub const DETECT_VERSION: u32 = 2;
 
 impl HardwareInfo {
     pub fn is_current(&self) -> bool {
-        self.version >= DETECT_VERSION
+        self.version >= DETECT_VERSION && self.hevc.is_some()
+    }
+
+    /// `kind` can record HEVC on this PC.
+    pub fn can_hevc(&self, kind: EncoderKind) -> bool {
+        self.hevc.as_ref().is_some_and(|h| h.contains(&kind))
     }
 
     pub fn primary_monitor(&self) -> (u32, u32, u32) {
@@ -132,6 +140,7 @@ pub fn detect() -> HardwareInfo {
         gpus: detect_gpus(),
         encoders: probes.iter().filter(|p| p.works).map(|p| p.kind).collect(),
         gpu_upload: probes.iter().filter(|p| p.gpu_upload).map(|p| p.kind).collect(),
+        hevc: Some(probes.iter().filter(|p| p.hevc).map(|p| p.kind).collect()),
         cpu_threads: std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4),
         ram_gb: detect_ram_gb(),
         monitors,

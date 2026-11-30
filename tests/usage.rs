@@ -34,6 +34,7 @@ fn record(name: &str, source: Source) {
     let factory: SourceFactory = Box::new(move || Ok(Box::new(WgcSource::new(source, 1920, 1080, true)?) as Box<dyn FrameSource>));
     let cfg = RecorderConfig {
         encoder: enc.kind,
+        hevc: false,
         width: 1920,
         height: 1080,
         fps: 60,
@@ -43,6 +44,7 @@ fn record(name: &str, source: Source) {
         session_dir: root.join("buffer"),
         gpu_upload: enc.gpu_upload,
         audio_bitrate_kbps: 160,
+        separate_audio: true,
     };
     // SNAG_USAGE_PREVIEW=1: also make live-preview frames, as while the Live
     // tab is open. They go to Snag's real preview block: don't use it while

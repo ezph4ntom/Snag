@@ -368,6 +368,11 @@ impl SoundTab {
                         });
                 });
             });
+            ui.add_enabled_ui(a.record_pc_audio, |ui| {
+                ui.checkbox(&mut a.separate_tracks, "Keep the microphone on a separate track").on_hover_text(
+                    "The editor can then turn your voice down or leave it out of a clip you already saved. Clips get about 1 MB bigger per 30 s. Changing this restarts the replay buffer.",
+                );
+            });
             if shared.connected && status.recording && status.audio {
                 let now = if status.audio_sources.is_empty() { "nothing".into() } else { status.audio_sources.join(", ") };
                 ui.label(dim(shared, format!("Recording now: {now}")).small());

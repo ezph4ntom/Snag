@@ -25,8 +25,9 @@ use super::library_tab::LibraryTab;
 use super::{Shared, dim};
 use crate::config::Settings;
 use crate::trimmer::audio::AudioPlayer;
+use crate::trimmer::filmstrip::Filmstrip;
 use crate::trimmer::player::{Decoder, Frame, decode_size, preview_size};
-use crate::trimmer::{ClipProbe, EditJob, Output, Piece, TrimJob, TrimMode, export, fast_join_problem, probe, trim};
+use crate::trimmer::{ClipProbe, EditJob, Mix, Output, Piece, TrimJob, TrimMode, export, fast_join_problem, probe, trim};
 
 /// Memory for recently decoded preview frames (kept for instant stepping
 /// back): about 48 MB, i.e. ~6 frames at 1080p, ~24 at 960x540.
@@ -35,6 +36,24 @@ const CACHE_BYTES: usize = 48 * 1024 * 1024;
 /// Smooth when the full-resolution frame is drawn smaller than it is
 /// (mipmaps avoid the shimmer plain down-scaling gives).
 const PREVIEW_FILTER: TextureOptions = TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+
+/// Clips whose timeline pictures are kept (about 3 MB each).
+const MAX_STRIPS: usize = 6;
+
+/// A clip's timeline pictures.
+struct Strip {
+    probe: Arc<ClipProbe>,
+    film: Filmstrip,
+    /// (frame, picture), in order.
+    thumbs: Vec<(usize, TextureHandle)>,
+}
+
+impl Strip {
+    /// The picture nearest to `frame`.
+    fn near(&self, frame: usize) -> Option<&TextureHandle> {
+        self.thumbs.iter().min_by_key(|(f, _)| f.abs_diff(frame)).map(|(_, t)| t)
+    }
+}
 
 /// Edits kept for Ctrl+Z.
 const UNDO_LIMIT: usize = 200;
@@ -82,6 +101,10 @@ struct Loaded {
     playing: Option<(Instant, usize)>,
     /// The clip's sound while playing (follows `playing`).
     audio: Option<AudioPlayer>,
+    /// How loud the PC's sound and the voice are in the saved clip.
+    mix: Mix,
+    /// Timeline pictures, the most recently shown clip last.
+    strips: Vec<Strip>,
     drag: Option<Drag>,
     /// The edit before a handle drag started (undone as one step).
     drag_before: Option<Snapshot>,
@@ -110,6 +133,8 @@ impl Loaded {
             cache: VecDeque::new(),
             playing: None,
             audio: None,
+            mix: Mix::default(),
+            strips: Vec::new(),
             drag: None,
             drag_before: None,
             undo: Vec::new(),
@@ -164,6 +189,30 @@ impl Loaded {
         self.pieces = s.pieces;
         self.select(s.sel, mode); // swaps the preview if it's another clip
         self.playhead = s.playhead.min(self.probe.frame_count().saturating_sub(1));
+    }
+
+    /// Starts the shown clip's timeline pictures, or picks up the ones that
+    /// have arrived.
+    fn update_strip(&mut self, ctx: &egui::Context) {
+        match self.strips.iter().position(|s| Arc::ptr_eq(&s.probe, &self.probe)) {
+            Some(i) if i + 1 == self.strips.len() => {}
+            Some(i) => self.strips[i..].rotate_left(1),
+            None => {
+                let wake = ctx.clone();
+                let film = Filmstrip::start(self.probe.clone(), move || wake.request_repaint());
+                self.strips.push(Strip { probe: self.probe.clone(), film, thumbs: Vec::new() });
+                if self.strips.len() > MAX_STRIPS {
+                    self.strips.remove(0);
+                }
+            }
+        }
+        for strip in &mut self.strips {
+            for t in strip.film.take() {
+                let image = egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
+                let at = strip.thumbs.partition_point(|(f, _)| *f < t.frame);
+                strip.thumbs.insert(at, (t.frame, ctx.load_texture("timeline", image, TextureOptions::LINEAR)));
+            }
+        }
     }
 
     fn piece(&self) -> &Piece {
@@ -312,9 +361,9 @@ pub struct TrimmerTab {
 }
 
 fn fmt_time(t: f64) -> String {
-    let t = t.max(0.0);
-    let m = (t / 60.0).floor();
-    format!("{:02}:{:06.3}", m as u32, t - m * 60.0)
+    // Rounded first, or 599.9999 s would read "09:60.000".
+    let ms = (t.max(0.0) * 1000.0).round() as u64;
+    format!("{:02}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
 }
 
 /// "1:05.3", a moment in a clip.
@@ -560,7 +609,8 @@ impl TrimmerTab {
         // frame (rows wrap on narrow windows); the preview gets the rest.
         // (At the smallest window size the controls need nearly all of it.)
         let avail = ui.available_size();
-        let area = vec2(avail.x, (avail.y - self.controls_h).max(80.0));
+        let short = avail.y < 470.0;
+        let area = vec2(avail.x, (avail.y - self.controls_h).max(if short { 60.0 } else { 80.0 }));
         let ppp = ctx.pixels_per_point();
         l.area_px = (area.x * ppp, area.y * ppp);
         let fit = l.fit_size();
@@ -664,18 +714,26 @@ impl TrimmerTab {
 
         // ---- timeline ----------------------------------------------------------
         ui.add_space(4.0);
-        timeline(ui, l, &colors, mode, shared.theme.corner_radius);
+        if !exporting_overwrite {
+            l.update_strip(&ctx);
+        }
+        timeline(ui, l, &colors, mode, shared.theme.corner_radius, short);
 
         // ---- pieces ------------------------------------------------------------
         ui.add_space(6.0);
-        if pieces_strip(ui, l, &colors, mode, !adding && !busy) {
+        if pieces_strip(ui, l, &colors, mode, !adding && !busy, short) {
             open_picker = true;
+        }
+
+        // ---- the clip's own sound ----------------------------------------------
+        if l.pieces.iter().any(|p| p.probe.separate_audio) {
+            mix_row(ui, l, shared, short);
         }
 
         // ---- selection info + export -----------------------------------------
         let piece = l.piece().clone();
         let eff = piece.first(mode);
-        let join_problem = if several && mode == TrimMode::Fast { fast_join_problem(&l.pieces) } else { None };
+        let join_problem = if several && mode == TrimMode::Fast { fast_join_problem(&l.pieces, l.mix) } else { None };
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(!l.undo.is_empty(), egui::Button::new("Undo").small()).on_hover_text("Undo the last change (Ctrl+Z)").clicked() {
                 l.undo(mode);
@@ -907,8 +965,11 @@ impl TrimmerTab {
             // ffmpeg's preview decoder holds the file open; Windows won't
             // replace a file that's open, so release it first.
             l.decoder = None;
+            l.strips.iter_mut().for_each(|s| s.film.stop_and_wait());
         }
         let encoder = shared.settings.video.encoder;
+        let hevc_ok = shared.settings.hardware.as_ref().is_some_and(|h| h.can_hevc(encoder));
+        let mix = l.mix;
         let pieces = l.pieces.clone();
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -920,10 +981,10 @@ impl TrimmerTab {
             };
             let result = if overwrite {
                 let p = &pieces[0];
-                let job = TrimJob { start: p.start, end: p.end, mode, output: Output::Overwrite, encoder };
+                let job = TrimJob { start: p.start, end: p.end, mode, output: Output::Overwrite, encoder, hevc_ok, mix };
                 trim(&p.probe, &job, &progress, &c).map(|p| vec![p])
             } else {
-                let job = EditJob { pieces, mode, separate: save == Save::Separate, encoder };
+                let job = EditJob { pieces, mode, separate: save == Save::Separate, encoder, hevc_ok, mix };
                 export(&job, &progress, &c)
             };
             let _ = tx.send(ExportMsg::Done(result.map_err(|e| format!("{e:#}"))));
@@ -941,10 +1002,12 @@ fn sync_audio(l: &mut Loaded, volume: f32) {
         Some((t0, f0)) if l.probe.audio_tracks > 0 => {
             if l.audio.as_ref().is_none_or(|a| a.anchor != t0) {
                 let from = l.probe.audio_seek_time(f0);
-                l.audio = Some(AudioPlayer::start(&l.probe.path, from, t0, volume));
+                let mix = l.probe.separate_audio.then_some(l.mix);
+                l.audio = Some(AudioPlayer::start(&l.probe.path, from, t0, volume, mix));
             }
             if let Some(a) = &l.audio {
                 a.set_volume(volume);
+                a.set_mix(l.mix);
             }
         }
         _ => l.audio = None,
@@ -1115,10 +1178,49 @@ fn show(ctx: &egui::Context, l: &mut Loaded, cache_index: usize) {
     l.shown = Some(f.index);
 }
 
-/// The pieces in order, as cards (click one to select it), then an "Add
-/// clip" card. Returns true when that was clicked.
-fn pieces_strip(ui: &mut egui::Ui, l: &mut Loaded, colors: &crate::themes::Colors, mode: TrimMode, can_add: bool) -> bool {
-    let card = vec2(168.0, 50.0);
+/// Clips with separate tracks: how loud the PC's sound and the voice are in
+/// the saved clip.
+fn mix_row(ui: &mut egui::Ui, l: &mut Loaded, shared: &Shared, short: bool) {
+    const TIP: &str = "How loud this is in the saved clip. Double-click: as recorded.";
+    let theme = shared.theme.clone();
+    ui.horizontal_wrapped(|ui| {
+        // Labels, sliders and the button share a middle line.
+        ui.set_row_height(28.0);
+        let slider = |ui: &mut egui::Ui, label: &str, value: &mut f32| {
+            // Label, slider and value stay together when the row wraps.
+            if ui.available_size_before_wrap().x < 250.0 {
+                ui.end_row();
+            }
+            ui.label(label).on_hover_text(TIP);
+            if super::widgets::pill_slider_to(ui, &theme, value, Mix::MAX, 120.0).on_hover_text(TIP).changed() {
+                *value = (*value * 100.0).round() / 100.0;
+            }
+            super::widgets::label_w(ui, &format!("{:.0} %", *value * 100.0), 44.0);
+        };
+        slider(ui, "PC sound", &mut l.mix.pc);
+        slider(ui, "Your voice", &mut l.mix.mic);
+        let muted = l.mix.mic == 0.0;
+        let c = &shared.theme.colors;
+        let mute = match muted {
+            true => egui::Button::new(RichText::new("Mute voice").color(c.accent_text.0)).fill(c.accent.0),
+            false => egui::Button::new("Mute voice"),
+        };
+        if ui.add(mute.small().selected(muted)).on_hover_text("Leave your voice out of the saved clip").clicked() {
+            l.mix.mic = if muted { 1.0 } else { 0.0 };
+        }
+        let some_without = l.pieces.iter().any(|p| p.probe.audio_tracks > 0 && !p.probe.separate_audio);
+        if some_without && l.mix.changed() {
+            ui.label(dim(shared, "(not in clips recorded without separate tracks)"));
+        }
+    });
+    ui.add_space(if short { 0.0 } else { 4.0 });
+}
+
+/// The pieces in order, as cards (click one to select it; flatter in a
+/// `short` window), then an "Add clip" card. Returns true when that was
+/// clicked.
+fn pieces_strip(ui: &mut egui::Ui, l: &mut Loaded, colors: &crate::themes::Colors, mode: TrimMode, can_add: bool, short: bool) -> bool {
+    let (card, head_y, sub_y) = if short { (vec2(168.0, 40.0), 4.0, 21.0) } else { (vec2(168.0, 50.0), 8.0, 28.0) };
     let mut clicked = None;
     let mut add = false;
     egui::ScrollArea::horizontal().id_salt("pieces").max_height(card.y + 6.0).show(ui, |ui| {
@@ -1152,8 +1254,8 @@ fn pieces_strip(ui: &mut egui::Ui, l: &mut Loaded, colors: &crate::themes::Color
                 );
                 let sub = super::widgets::one_line(&p, sub, egui::FontId::proportional(11.0), colors.text_dim.0, text_w);
                 let clip = rect.shrink2(vec2(8.0, 0.0));
-                p.with_clip_rect(clip).galley(rect.min + vec2(8.0, 8.0), head, colors.text.0);
-                p.with_clip_rect(clip).galley(rect.min + vec2(8.0, 28.0), sub, colors.text_dim.0);
+                p.with_clip_rect(clip).galley(rect.min + vec2(8.0, head_y), head, colors.text.0);
+                p.with_clip_rect(clip).galley(rect.min + vec2(8.0, sub_y), sub, colors.text_dim.0);
                 if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     clicked = Some(i);
                 }
@@ -1188,20 +1290,45 @@ fn pieces_strip(ui: &mut egui::Ui, l: &mut Loaded, colors: &crate::themes::Color
     add
 }
 
-/// The timeline: track, keyframe ticks, the pieces of this clip (the
-/// selected one with two draggable handles) and the playhead. Click or drag
-/// anywhere else to scrub; a click inside another piece selects it.
-fn timeline(ui: &mut egui::Ui, l: &mut Loaded, colors: &crate::themes::Colors, mode: TrimMode, radius: f32) {
+/// The timeline: pictures of the clip, keyframe ticks, the pieces of this
+/// clip (the selected one with two draggable handles) and the playhead.
+/// Click or drag anywhere else to scrub; a click inside another piece
+/// selects it. Flatter in a `short` window.
+fn timeline(ui: &mut egui::Ui, l: &mut Loaded, colors: &crate::themes::Colors, mode: TrimMode, radius: f32, short: bool) {
     let n = l.probe.frame_count();
     let last = (n - 1).max(1) as f32;
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::click_and_drag());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if short { 56.0 } else { 70.0 }), Sense::click_and_drag());
     let track = Rect::from_min_max(pos2(rect.left() + 10.0, rect.top() + 16.0), pos2(rect.right() - 10.0, rect.bottom() - 10.0));
     let x_of = |f: usize| track.left() + track.width() * (f as f32 / last);
     let f_of = |x: f32| (((x - track.left()) / track.width()).clamp(0.0, 1.0) * last).round() as usize;
     let painter = ui.painter_at(rect);
     let dim = colors.text_dim.0;
+    // The corners of `r`: round where it's at one of the track's ends.
+    let ends = |track: Rect, r: Rect| {
+        let round = radius.min(8.0) as u8;
+        let at = |yes: bool| if yes { round } else { 0 };
+        let (left, right) = (at(r.left() <= track.left()), at(r.right() >= track.right()));
+        egui::CornerRadius { nw: left, sw: left, ne: right, se: right }
+    };
 
     painter.rect_filled(track, radius.min(8.0), colors.timeline.0);
+    let strip = l.strips.last().filter(|s| Arc::ptr_eq(&s.probe, &l.probe) && !s.thumbs.is_empty());
+    if let Some(strip) = strip {
+        // Pictures side by side, each of the moment it covers; the last one
+        // is cut off at the clip's end.
+        let shape = l.probe.width.max(1) as f32 / l.probe.height.max(1) as f32;
+        let tile = (track.height() * shape).clamp(8.0, track.width().max(8.0));
+        let mut left = track.left();
+        while left < track.right() - 0.5 {
+            let right = (left + tile).min(track.right());
+            let r = Rect::from_min_max(pos2(left, track.top()), pos2(right, track.bottom()));
+            if let Some(t) = strip.near(f_of(r.center().x)) {
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(r.width() / tile, 1.0));
+                painter.add(egui::epaint::RectShape::filled(r, ends(track, r), Color32::WHITE).with_texture(t.id(), uv));
+            }
+            left += tile;
+        }
+    }
     // Outline, so the track stays visible when it's the same color as the
     // background (OLED black).
     painter.rect_stroke(track, radius.min(8.0), Stroke::new(1.0, colors.border.0), egui::StrokeKind::Inside);
@@ -1231,28 +1358,46 @@ fn timeline(ui: &mut egui::Ui, l: &mut Loaded, colors: &crate::themes::Colors, m
     // Keyframes as small ticks at the bottom of the track (left out when
     // they'd be a solid comb: long clips have one every second).
     if track.width() / l.probe.keyframes.len().max(1) as f32 >= 6.0 {
+        let tick = if strip.is_some() { Color32::from_white_alpha(150) } else { dim };
         for &k in &l.probe.keyframes {
             let x = x_of(k);
-            painter.line_segment([pos2(x, track.bottom() - 5.0), pos2(x, track.bottom())], Stroke::new(1.0, dim));
+            painter.line_segment([pos2(x, track.bottom() - 5.0), pos2(x, track.bottom())], Stroke::new(1.0, tick));
         }
     }
 
     // The other pieces of this clip, dimmer, numbered when there are several.
     let several = l.pieces.len() > 1;
+    // Where the pictures stay (the pieces); the rest of the track is washed
+    // out, the more so as it isn't saved.
+    let mut kept: Vec<(f32, f32)> = Vec::new();
     for (i, piece) in l.pieces.iter().enumerate() {
         if i == l.sel || !Arc::ptr_eq(&piece.probe, &l.probe) {
             continue;
         }
         let r = Rect::from_min_max(pos2(x_of(piece.first(mode)), track.top()), pos2(x_of(piece.end), track.bottom()));
-        painter.rect_filled(r, 0.0, colors.timeline_selection.0.gamma_multiply(0.45));
-        painter.text(r.left_top() + vec2(4.0, 2.0), egui::Align2::LEFT_TOP, (i + 1).to_string(), egui::FontId::proportional(10.0), dim);
+        if strip.is_some() {
+            kept.push((r.left(), r.right()));
+            painter.rect_filled(r, 0.0, colors.timeline.0.gamma_multiply(0.35));
+        } else {
+            painter.rect_filled(r, 0.0, colors.timeline_selection.0.gamma_multiply(0.45));
+        }
+        piece_number(&painter, r.left_top() + vec2(3.0, 2.0), i + 1, if strip.is_some() { None } else { Some(dim) });
     }
     let piece = l.piece().clone();
     let eff = piece.first(mode);
     let sel = Rect::from_min_max(pos2(x_of(eff), track.top()), pos2(x_of(piece.end), track.bottom()));
-    painter.rect_filled(sel, 0.0, colors.timeline_selection.0);
+    if strip.is_some() {
+        kept.push((sel.left(), sel.right()));
+        for (left, right) in gaps(track.left(), track.right(), kept) {
+            let r = Rect::from_min_max(pos2(left, track.top()), pos2(right, track.bottom()));
+            painter.rect_filled(r, ends(track, r), colors.timeline.0.gamma_multiply(0.75));
+        }
+        painter.rect_stroke(sel, 0.0, Stroke::new(2.0, colors.accent.0), egui::StrokeKind::Inside);
+    } else {
+        painter.rect_filled(sel, 0.0, colors.timeline_selection.0);
+    }
     if several {
-        painter.text(sel.left_top() + vec2(7.0, 2.0), egui::Align2::LEFT_TOP, (l.sel + 1).to_string(), egui::FontId::proportional(10.0), colors.text.0);
+        piece_number(&painter, sel.left_top() + vec2(6.0, 3.0), l.sel + 1, if strip.is_some() { None } else { Some(colors.text.0) });
     }
     if mode == TrimMode::Fast && eff != piece.start {
         // Where the handle was dragged to, before snapping.
@@ -1340,9 +1485,56 @@ fn timeline(ui: &mut egui::Ui, l: &mut Loaded, colors: &crate::themes::Colors, m
     }
 }
 
+/// A piece's number on the timeline; on pictures (no `color`) white on a
+/// dark patch, readable whatever is behind it.
+fn piece_number(painter: &egui::Painter, at: Pos2, n: usize, color: Option<Color32>) {
+    let galley = painter.layout_no_wrap(n.to_string(), egui::FontId::proportional(10.0), color.unwrap_or(Color32::WHITE));
+    if color.is_none() {
+        let patch = Rect::from_min_size(at, galley.size()).expand2(vec2(3.0, 0.0)).translate(vec2(2.0, 0.0));
+        painter.rect_filled(patch, 3.0, Color32::from_black_alpha(170));
+    }
+    let shift = if color.is_none() { 2.0 } else { 1.0 };
+    painter.galley(at + vec2(shift, 0.0), galley, Color32::WHITE);
+}
+
+/// What `taken` (ranges, any order, possibly overlapping) leaves of
+/// `from..to`.
+fn gaps(from: f32, to: f32, mut taken: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    taken.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = Vec::new();
+    let mut at = from;
+    for (left, right) in taken {
+        if left > at {
+            out.push((at, left.min(to)));
+        }
+        at = at.max(right);
+    }
+    if at < to {
+        out.push((at, to));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_round_up_to_the_next_minute() {
+        assert_eq!(fmt_time(599.9999), "10:00.000");
+        assert_eq!(fmt_time(59.9994), "00:59.999");
+        assert_eq!(fmt_time(65.25), "01:05.250");
+        assert_eq!(fmt_time(-1.0), "00:00.000");
+    }
+
+    #[test]
+    fn the_rest_of_the_track_is_washed_out() {
+        assert_eq!(gaps(0.0, 100.0, vec![(20.0, 40.0)]), [(0.0, 20.0), (40.0, 100.0)]);
+        assert_eq!(gaps(0.0, 100.0, vec![(60.0, 100.0), (0.0, 30.0)]), [(30.0, 60.0)]);
+        // Overlapping pieces (Fast mode can start one before the last ends).
+        assert_eq!(gaps(0.0, 100.0, vec![(10.0, 50.0), (40.0, 45.0)]), [(0.0, 10.0), (50.0, 100.0)]);
+        assert!(gaps(0.0, 100.0, vec![(0.0, 100.0)]).is_empty());
+    }
 
     fn clip(name: &str, frames: usize) -> Arc<ClipProbe> {
         Arc::new(ClipProbe {
@@ -1357,6 +1549,7 @@ mod tests {
             audio_tracks: 1,
             video_format: String::new(),
             audio_formats: Vec::new(),
+            separate_audio: false,
             title: None,
         })
     }

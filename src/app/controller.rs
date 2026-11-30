@@ -580,17 +580,21 @@ impl Controller {
         let source = self.source();
         let monitor = self.target_monitor();
         self.session_counter += 1;
+        let hevc = v.use_hevc(self.settings.hardware.as_ref());
+        let kbps = crate::encode::video_kbps(v.bitrate_kbps, hevc);
         let cfg = RecorderConfig {
             encoder: v.encoder,
+            hevc,
             width: w,
             height: h,
             fps: v.fps,
-            bitrate_kbps: v.bitrate_kbps,
+            bitrate_kbps: kbps,
             buffer_seconds: self.settings.buffer_seconds,
             segment_seconds: 1,
             session_dir: crate::paths::buffer_root().join(format!("session_{}", self.session_counter)),
             gpu_upload: self.settings.hardware.as_ref().is_some_and(|h| h.gpu_upload.contains(&v.encoder)),
             audio_bitrate_kbps: self.settings.audio.bitrate_kbps,
+            separate_audio: self.settings.audio.separate_tracks,
         };
         self.audio_selection.set(self.settings.audio.clone());
         let selection = self.audio_selection.clone();
@@ -611,8 +615,8 @@ impl Controller {
             w,
             h,
             v.fps,
-            v.bitrate_kbps,
-            v.encoder.label(),
+            kbps,
+            v.encoder.label_for(hevc),
             what
         );
         match Recorder::start(cfg, source, audio) {
@@ -933,7 +937,7 @@ impl Controller {
             Some(r) => {
                 let ss = &r.session;
                 s.state = if ss.start_instant().is_some() { "Recording".into() } else { "Starting...".into() };
-                s.encoder = ss.encoder.label().into();
+                s.encoder = ss.encoder.label_for(ss.hevc).into();
                 s.resolution = format!("{}x{}", ss.width, ss.height);
                 s.fps = ss.fps;
                 s.monitor = monitor_name(ss.monitor.load(Ordering::Relaxed));

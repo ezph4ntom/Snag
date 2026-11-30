@@ -129,6 +129,7 @@ fn record(selection: AudioSettings, name: &str) -> Vec<f32> {
     let rec = Recorder::start(
         RecorderConfig {
             encoder: enc.kind,
+            hevc: false,
             width: w,
             height: h,
             fps: 30,
@@ -138,6 +139,7 @@ fn record(selection: AudioSettings, name: &str) -> Vec<f32> {
             session_dir: root.join("session"),
             gpu_upload: enc.gpu_upload,
             audio_bitrate_kbps: 160,
+            separate_audio: true,
         },
         source,
         Some(audio),

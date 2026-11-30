@@ -13,7 +13,7 @@
 //!   that name once complete,
 //! * `buffer.m3u8`: HLS playlist listing the complete segments.
 //!
-//! Segments may also contain an AAC audio track next to the video track.
+//! Segments may also contain AAC audio tracks next to the video track.
 //!
 //! Concatenating `init.mp4` + any run of consecutive segments is a valid,
 //! playable fragmented MP4, which is how clips are cut without re-encoding.
@@ -42,21 +42,33 @@ impl EncoderKind {
     /// Preference order when auto-selecting.
     pub const ALL: [EncoderKind; 4] = [Self::Nvenc, Self::Amf, Self::Qsv, Self::X264];
 
-    pub fn ffmpeg_codec(self) -> &'static str {
-        match self {
-            Self::Nvenc => "h264_nvenc",
-            Self::Amf => "h264_amf",
-            Self::Qsv => "h264_qsv",
-            Self::X264 => "libx264",
+    /// HEVC only exists for the hardware encoders (x265 on the CPU would be
+    /// far too slow while gaming), so `hevc` does nothing for x264.
+    pub fn ffmpeg_codec(self, hevc: bool) -> &'static str {
+        match (self, hevc) {
+            (Self::Nvenc, false) => "h264_nvenc",
+            (Self::Nvenc, true) => "hevc_nvenc",
+            (Self::Amf, false) => "h264_amf",
+            (Self::Amf, true) => "hevc_amf",
+            (Self::Qsv, false) => "h264_qsv",
+            (Self::Qsv, true) => "hevc_qsv",
+            (Self::X264, _) => "libx264",
         }
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Nvenc => "NVIDIA NVENC (H.264)",
-            Self::Amf => "AMD AMF (H.264)",
-            Self::Qsv => "Intel Quick Sync (H.264)",
-            Self::X264 => "x264 software (H.264)",
+        self.label_for(false)
+    }
+
+    pub fn label_for(self, hevc: bool) -> &'static str {
+        match (self, hevc) {
+            (Self::Nvenc, false) => "NVIDIA NVENC (H.264)",
+            (Self::Nvenc, true) => "NVIDIA NVENC (HEVC)",
+            (Self::Amf, false) => "AMD AMF (H.264)",
+            (Self::Amf, true) => "AMD AMF (HEVC)",
+            (Self::Qsv, false) => "Intel Quick Sync (H.264)",
+            (Self::Qsv, true) => "Intel Quick Sync (HEVC)",
+            (Self::X264, _) => "x264 software (H.264)",
         }
     }
 
@@ -65,10 +77,21 @@ impl EncoderKind {
     }
 }
 
+/// The video bitrate to use for a bitrate setting of `kbps` (which is an
+/// H.264 bitrate). HEVC gets three quarters of it: files a quarter smaller,
+/// with a difference too small to see. Measured with NVENC (RTX 30) on real
+/// clips at 18.5 Mbps 1080p60: HEVC needs ~90 % of the bitrate for *equal*
+/// VMAF; at 75 % it loses 0.5-1.5 points of 100 (a visible difference: ~6).
+pub fn video_kbps(kbps: u32, hevc: bool) -> u32 {
+    if hevc { kbps / 4 * 3 } else { kbps }
+}
+
 /// Parameters for one recording session.
 #[derive(Clone, Debug)]
 pub struct EncoderConfig {
     pub kind: EncoderKind,
+    /// HEVC instead of H.264 (hardware encoders where detection passed it).
+    pub hevc: bool,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -83,10 +106,14 @@ pub struct EncoderConfig {
     pub gpu_upload: bool,
     /// Also record an audio track (fed through `VideoEncoder::take_audio_sink`).
     pub audio: bool,
+    /// Three audio tracks instead of one: see `audio::TRACK_NAMES`.
+    pub separate_audio: bool,
+    /// Per track.
     pub audio_bitrate_kbps: u32,
 }
 
-/// Where the recorder writes audio: interleaved stereo f32 at 48 kHz, where
+/// Where the recorder writes audio: interleaved f32 at 48 kHz (stereo, or
+/// six channels with `separate_audio`: left and right of each track), where
 /// sample 0 is the same instant as video frame 0.
 pub trait AudioSink: Send {
     /// Blocks until the encoder accepts audio. Call it right away (not after

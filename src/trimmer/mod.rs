@@ -13,6 +13,7 @@
 //!   and very slightly lossy (high bitrate keeps it visually identical).
 
 pub mod audio;
+pub mod filmstrip;
 pub mod player;
 
 use std::io::{BufRead, BufReader};
@@ -53,6 +54,9 @@ pub struct ClipProbe {
     pub video_format: String,
     /// Each audio track's codec, sample rate and channels ("aac 48000 2").
     pub audio_formats: Vec<String>,
+    /// Recorded with separate tracks (`audio::TRACK_NAMES`): the PC's sound
+    /// and the voice can still be changed.
+    pub separate_audio: bool,
     /// The file's title tag (the game a Snag clip came from).
     pub title: Option<String>,
 }
@@ -100,6 +104,10 @@ impl ClipProbe {
     /// File time of `frame`, for decoding the sound that goes with it.
     pub fn audio_seek_time(&self, frame: usize) -> f64 {
         self.video_offset + self.time_of(frame)
+    }
+
+    pub fn is_hevc(&self) -> bool {
+        self.video_format.starts_with("hevc")
     }
 
     pub fn bitrate_kbps(&self) -> u32 {
@@ -161,18 +169,24 @@ pub fn probe(path: &Path) -> Result<ClipProbe> {
     if keyframes.first() != Some(&0) {
         keyframes.insert(0, 0);
     }
-    let audio_formats: Vec<String> = crate::win::hidden_command(crate::paths::ffprobe_exe())
-        .args(["-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name,sample_rate,channels", "-of", "csv=p=0"])
+    let audio: serde_json::Value = crate::win::hidden_command(crate::paths::ffprobe_exe())
+        .args(["-v", "error", "-select_streams", "a", "-of", "json"])
+        .args(["-show_entries", "stream=codec_name,sample_rate,channels:stream_tags=handler_name"])
         .arg(path)
         .output()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(|l| l.trim().replace(',', " "))
-                .collect()
-        })
+        .ok()
+        .and_then(|o| serde_json::from_slice(&o.stdout).ok())
         .unwrap_or_default();
+    let audio = audio["streams"].as_array().cloned().unwrap_or_default();
+    let audio_formats: Vec<String> = audio
+        .iter()
+        .map(|s| {
+            let text = |key: &str| s[key].as_str().unwrap_or("?").to_string();
+            format!("{} {} {}", text("codec_name"), text("sample_rate"), s["channels"].as_u64().unwrap_or(0))
+        })
+        .collect();
+    let names = audio.iter().map(|s| s["tags"]["handler_name"].as_str().unwrap_or(""));
+    let separate_audio = names.eq(crate::audio::TRACK_NAMES);
     let field = |key: &str| match &stream[key] {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Number(n) => n.to_string(),
@@ -192,6 +206,7 @@ pub fn probe(path: &Path) -> Result<ClipProbe> {
         audio_tracks: audio_formats.len(),
         video_format,
         audio_formats,
+        separate_audio,
         title,
     })
 }
@@ -200,6 +215,77 @@ pub fn probe(path: &Path) -> Result<ClipProbe> {
 pub enum TrimMode {
     Fast,
     Precise,
+}
+
+/// How loud the PC's sound and the voice are in the saved clip (1 = as
+/// recorded). Only for clips recorded with separate tracks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mix {
+    pub pc: f32,
+    pub mic: f32,
+}
+
+impl Default for Mix {
+    fn default() -> Self {
+        Mix { pc: 1.0, mic: 1.0 }
+    }
+}
+
+impl Mix {
+    pub const MAX: f32 = 2.0;
+
+    pub fn changed(&self) -> bool {
+        *self != Mix::default()
+    }
+
+    /// The filter that mixes a clip's PC and microphone tracks into `[snd]`.
+    fn filter(&self) -> String {
+        // Turned up, peaks could go past full scale: round them off.
+        let limit = if self.pc > 1.0 || self.mic > 1.0 { ",alimiter=level=disabled:limit=0.98:attack=1:release=50" } else { "" };
+        format!(
+            "[0:a:1]volume={:.3}[pc];[0:a:2]volume={:.3}[mic];[pc][mic]amerge=inputs=2,pan=stereo|c0=c0+c2|c1=c1+c3{limit}[snd]",
+            self.pc, self.mic
+        )
+    }
+}
+
+/// What becomes of a piece's sound tracks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sound {
+    /// All of them stay.
+    Keep,
+    /// Only the first (in a clip with separate tracks: the whole mix).
+    First,
+    /// One track, the PC's sound and the voice mixed again. The separate
+    /// tracks are left out: a voice turned off must not be in the file.
+    Mix(Mix),
+}
+
+impl Sound {
+    fn of(probe: &ClipProbe, mix: Mix, one_track: bool) -> Sound {
+        match (probe.separate_audio && mix.changed(), one_track) {
+            (true, _) => Sound::Mix(mix),
+            (false, true) => Sound::First,
+            (false, false) => Sound::Keep,
+        }
+    }
+
+    /// The formats (see `ClipProbe::audio_formats`) of the tracks it leaves.
+    fn formats(self, probe: &ClipProbe) -> Vec<String> {
+        match self {
+            Sound::Keep => probe.audio_formats.clone(),
+            Sound::First => probe.audio_formats.iter().take(1).cloned().collect(),
+            Sound::Mix(_) => vec!["aac 48000 2".into()],
+        }
+    }
+}
+
+/// Pieces joined into one clip get a single sound track, the mix, if the
+/// volumes were changed or only some of the clips have separate tracks (the
+/// others' sound would be missing from those).
+fn one_track(pieces: &[Piece], mix: Mix) -> bool {
+    let separate = pieces.iter().filter(|p| p.probe.separate_audio).count();
+    separate > 0 && (mix.changed() || separate < pieces.len())
 }
 
 #[derive(Clone, Debug)]
@@ -219,6 +305,9 @@ pub struct TrimJob {
     pub output: Output,
     /// Encoder for precise mode.
     pub encoder: EncoderKind,
+    /// `encoder` can do HEVC: precise trims of HEVC clips stay HEVC.
+    pub hevc_ok: bool,
+    pub mix: Mix,
 }
 
 /// First frame that will actually be in the output.
@@ -244,7 +333,8 @@ pub fn trim(probe: &ClipProbe, job: &TrimJob, progress: &dyn Fn(f32), cancel: &A
     };
     let part = PartFiles(vec![dir.join(format!(".{stem}.trim.part.mp4"))]);
     log::info!("trim {:?}: {}..={} of {} -> {}", job.mode, job.start, job.end, src.display(), final_path.display());
-    cut(probe, job.start, job.end, job.mode, job.encoder, None, &part.0[0], progress, cancel)?;
+    let how = How { mode: job.mode, encoder: job.encoder, hevc_ok: job.hevc_ok, sound: Sound::of(probe, job.mix, false), fit: None };
+    cut(probe, job.start, job.end, &how, &part.0[0], progress, cancel)?;
     // The trimmed clip keeps the original's dates, so it stays in its place
     // in date-sorted lists instead of jumping to "newest".
     finish(&part.0[0], &final_path, ClipTimes::of(src))?;
@@ -252,21 +342,36 @@ pub fn trim(probe: &ClipProbe, job: &TrimJob, progress: &dyn Fn(f32), cancel: &A
     Ok(final_path)
 }
 
-/// Writes frames `start..=end` of `probe`'s clip to `out` (an mp4). With
-/// `fit` (Precise joins), the result has exactly that format. Returns how
-/// many frames it wrote.
-#[allow(clippy::too_many_arguments)]
+/// How `cut` writes a piece.
+struct How<'a> {
+    mode: TrimMode,
+    encoder: EncoderKind,
+    hevc_ok: bool,
+    sound: Sound,
+    /// Precise joins: the result has exactly this format.
+    fit: Option<&'a Fit>,
+}
+
+/// The bitrate for re-encoding a clip: a quarter more than it has, so
+/// nothing visible is lost (and more when it goes from HEVC to H.264).
+fn precise_kbps(probe: &ClipProbe, hevc: bool) -> u32 {
+    let kbps = probe.bitrate_kbps() as f64 * 1.25;
+    let kbps = if probe.is_hevc() && !hevc { kbps / 0.75 } else { kbps };
+    (kbps as u32).max(crate::encode::video_kbps(8000, hevc))
+}
+
+/// Writes frames `start..=end` of `probe`'s clip to `out` (an mp4). Returns
+/// how many frames it wrote.
 fn cut(
     probe: &ClipProbe,
     start: usize,
     end: usize,
-    mode: TrimMode,
-    encoder: EncoderKind,
-    fit: Option<&Fit>,
+    how: &How,
     out: &Path,
     progress: &dyn Fn(f32),
     cancel: &AtomicBool,
 ) -> Result<usize> {
+    let How { mode, encoder, hevc_ok, sound, fit } = *how;
     let src = &probe.path;
     let start = effective_start(probe, start, mode);
     let mut frames = end - start + 1;
@@ -281,17 +386,33 @@ fn cut(
             // (aiming at the keyframe itself could round to the previous one).
             cmd.args(["-ss", &format!("{:.6}", probe.seek_time(start, half))])
                 .arg("-i")
-                .arg(src)
-                .args(["-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero"]);
+                .arg(src);
+            match sound {
+                Sound::Keep => cmd.args(["-map", "0", "-c", "copy"]),
+                Sound::First => cmd.args(["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy"]),
+                // The video is still copied; only the sound is made anew.
+                Sound::Mix(mix) => cmd
+                    .args(["-filter_complex", &mix.filter(), "-map", "0:v:0", "-map", "[snd]"])
+                    .args(["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]),
+            };
+            cmd.args(["-avoid_negative_ts", "make_zero"]);
         }
         TrimMode::Precise => {
             // Accurate seek decodes from the keyframe and drops frames before
             // the target; half a frame early so rounding can't skip `start`.
             cmd.args(["-ss", &format!("{:.6}", probe.seek_time(start, -half))]).arg("-i").arg(src);
+            let hevc = hevc_ok && fit.map_or(probe.is_hevc(), |f| f.hevc);
             let (fps, kbps) = match fit {
                 None => {
-                    cmd.args(["-map", "0:v:0", "-map", "0:a?", "-c:a", "aac", "-b:a", "160k"]);
-                    (probe.fps.round().max(1.0) as u32, (probe.bitrate_kbps() as f64 * 1.25).max(8000.0) as u32)
+                    match sound {
+                        Sound::Keep => cmd.args(["-map", "0:v:0", "-map", "0:a?", "-b:a", "160k"]),
+                        Sound::First => cmd.args(["-map", "0:v:0", "-map", "0:a:0?", "-b:a", "160k"]),
+                        Sound::Mix(mix) => cmd
+                            .args(["-filter_complex", &mix.filter(), "-map", "0:v:0", "-map", "[snd]"])
+                            .args(["-b:a", "192k", "-ar", "48000"]),
+                    };
+                    cmd.args(["-c:a", "aac"]);
+                    (probe.fps.round().max(1.0) as u32, precise_kbps(probe, hevc))
                 }
                 Some(f) => {
                     // Same size (fitted, not stretched), frame rate and sound
@@ -299,14 +420,18 @@ fn cut(
                     let (w, h) = (f.width, f.height);
                     let seconds = frames as f64 / probe.fps.max(1.0);
                     frames = ((seconds * f.fps as f64).round() as usize).max(1);
-                    if probe.audio_tracks < f.audio_tracks {
+                    if let Sound::Mix(mix) = sound {
+                        cmd.args(["-filter_complex", &mix.filter()]);
+                    } else if probe.audio_tracks < f.audio_tracks {
                         // Silence for the tracks this clip doesn't have
                         // (input 1, right after the clip).
                         cmd.args(["-f", "lavfi", "-t", &format!("{:.3}", seconds + 0.5), "-i", "anullsrc=r=48000:cl=stereo"]);
                     }
                     cmd.args(["-map", "0:v:0"]);
                     for track in 0..f.audio_tracks {
-                        if track < probe.audio_tracks {
+                        if let Sound::Mix(_) = sound {
+                            cmd.args(["-map", "[snd]"]);
+                        } else if track < probe.audio_tracks {
                             cmd.args(["-map", &format!("0:a:{track}")]);
                         } else {
                             cmd.args(["-map", "1:a"]);
@@ -320,7 +445,7 @@ fn cut(
                     (f.fps, f.kbps)
                 }
             };
-            cmd.args(crate::encode::ffmpeg::video_codec_args(encoder, fps, kbps, 1, false));
+            cmd.args(crate::encode::ffmpeg::video_codec_args(encoder, hevc, fps, kbps, 1, false));
         }
     }
     cmd.args(["-frames:v", &frames.to_string(), "-movflags", "+faststart", "-f", "mp4"])
@@ -438,6 +563,7 @@ struct Fit {
     height: u32,
     fps: u32,
     kbps: u32,
+    hevc: bool,
     audio_tracks: usize,
 }
 
@@ -486,8 +612,10 @@ impl Piece {
 }
 
 /// Why `pieces` can't be joined without re-encoding (None: they can).
-pub fn fast_join_problem(pieces: &[Piece]) -> Option<&'static str> {
+pub fn fast_join_problem(pieces: &[Piece], mix: Mix) -> Option<&'static str> {
     let first = &pieces.first()?.probe;
+    let one = one_track(pieces, mix);
+    let tracks = |p: &ClipProbe| Sound::of(p, mix, one).formats(p);
     for p in pieces.iter().map(|p| &p.probe) {
         if (p.width, p.height) != (first.width, first.height) {
             return Some("The clips have different sizes");
@@ -498,7 +626,7 @@ pub fn fast_join_problem(pieces: &[Piece]) -> Option<&'static str> {
         if p.video_format != first.video_format {
             return Some("The clips' video formats differ");
         }
-        if p.audio_formats != first.audio_formats {
+        if tracks(p) != tracks(first) {
             return Some("The clips' sound tracks differ");
         }
     }
@@ -513,6 +641,9 @@ pub struct EditJob {
     pub separate: bool,
     /// Encoder for precise mode.
     pub encoder: EncoderKind,
+    /// See `TrimJob`.
+    pub hevc_ok: bool,
+    pub mix: Mix,
 }
 
 /// Exports an edit: one new file per piece (`separate`), else one clip with
@@ -535,7 +666,15 @@ pub fn export(job: &EditJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Res
                 bail!("cancelled");
             }
             let frames = p.frames(job.mode);
-            let trim_job = TrimJob { start: p.start, end: p.end, mode: job.mode, output: Output::NewFile, encoder: job.encoder };
+            let trim_job = TrimJob {
+                start: p.start,
+                end: p.end,
+                mode: job.mode,
+                output: Output::NewFile,
+                encoder: job.encoder,
+                hevc_ok: job.hevc_ok,
+                mix: job.mix,
+            };
             out.push(trim(&p.probe, &trim_job, &|f| progress(share(done, frames, f)), cancel)?);
             done += frames;
         }
@@ -551,20 +690,24 @@ pub fn export(job: &EditJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Res
 fn join(job: &EditJob, total: usize, progress: &dyn Fn(usize, usize, f32), cancel: &AtomicBool) -> Result<PathBuf> {
     let first = &job.pieces[0].probe;
     if job.mode == TrimMode::Fast {
-        if let Some(why) = fast_join_problem(&job.pieces) {
+        if let Some(why) = fast_join_problem(&job.pieces, job.mix) {
             bail!("{why}: they can only be joined in Precise mode");
         }
     }
     let dir = first.path.parent().unwrap_or(Path::new("."));
     let stem = first.path.file_stem().unwrap_or_default().to_string_lossy().to_string();
     let final_path = crate::win::unique_path(dir, &format!("{stem}_edit"), "mp4");
+    let one = one_track(&job.pieces, job.mix);
+    let tracks = |p: &ClipProbe| Sound::of(p, job.mix, one).formats(p).len();
+    let hevc = job.hevc_ok && first.is_hevc();
     let fit = (job.mode == TrimMode::Precise).then(|| Fit {
         // Even sizes (the encoders need them).
         width: first.width.max(2) & !1,
         height: first.height.max(2) & !1,
         fps: first.fps.round().max(1.0) as u32,
-        kbps: job.pieces.iter().map(|p| (p.probe.bitrate_kbps() as f64 * 1.25) as u32).max().unwrap_or(0).max(8000),
-        audio_tracks: job.pieces.iter().map(|p| p.probe.audio_tracks).max().unwrap_or(0),
+        kbps: job.pieces.iter().map(|p| precise_kbps(&p.probe, hevc)).max().unwrap_or(8000),
+        hevc,
+        audio_tracks: job.pieces.iter().map(|p| tracks(&p.probe)).max().unwrap_or(0),
     });
     log::info!(
         "join {:?}: {} pieces, {total} frames -> {}",
@@ -582,7 +725,14 @@ fn join(job: &EditJob, total: usize, progress: &dyn Fn(usize, usize, f32), cance
         let part = dir.join(format!(".{stem}.edit.{i}.part.mp4"));
         parts.0.push(part.clone());
         let frames = p.frames(job.mode);
-        let written = cut(&p.probe, p.start, p.end, job.mode, job.encoder, fit.as_ref(), &part, &|f| progress(done, frames, f), cancel)?;
+        let how = How {
+            mode: job.mode,
+            encoder: job.encoder,
+            hevc_ok: job.hevc_ok,
+            sound: Sound::of(&p.probe, job.mix, one),
+            fit: fit.as_ref(),
+        };
+        let written = cut(&p.probe, p.start, p.end, &how, &part, &|f| progress(done, frames, f), cancel)?;
         let (video, file) = video_start(&part)?;
         timing.push((written, video, file));
         done += frames;
@@ -610,6 +760,9 @@ fn join(job: &EditJob, total: usize, progress: &dyn Fn(usize, usize, f32), cance
         .args(["-f", "concat", "-safe", "0", "-i"])
         .arg(&list)
         .args(["-map", "0", "-c", "copy"]);
+    if !one && first.separate_audio {
+        cmd.args(crate::encode::ffmpeg::track_args());
+    }
     if let Some(t) = &first.title {
         cmd.args(["-metadata", &format!("title={t}")]);
     }
@@ -666,8 +819,40 @@ mod tests {
             audio_tracks: 1,
             video_format: "h264 yuv420p High 42".into(),
             audio_formats: vec!["aac 48000 2".into()],
+            separate_audio: false,
             title: None,
         }
+    }
+
+    #[test]
+    fn separate_tracks_join_with_clips_that_have_one() {
+        let one = Arc::new(probe_with(vec![0, 60], 120));
+        let mut p = probe_with(vec![0, 60], 120);
+        p.audio_tracks = 3;
+        p.audio_formats = vec!["aac 48000 2".into(); 3];
+        p.separate_audio = true;
+        let three = Arc::new(p);
+        let (a, b) = (Piece::whole(one.clone()), Piece::whole(three.clone()));
+        let same = Mix::default();
+        let muted = Mix { mic: 0.0, ..same };
+        // Unchanged volumes: a clip keeps its tracks, unless it's joined with
+        // one that has only the mix.
+        assert!(!one_track(std::slice::from_ref(&b), same) && !one_track(&[b.clone(), b.clone()], same));
+        assert!(one_track(&[a.clone(), b.clone()], same));
+        assert_eq!(fast_join_problem(&[a.clone(), b.clone()], same), None);
+        // Changed: the clips with separate tracks are mixed again into one
+        // track (never keeping the voice's own track); others stay.
+        assert!(one_track(&[b.clone(), b.clone()], muted));
+        assert_eq!(Sound::of(&three, muted, true), Sound::Mix(muted));
+        assert_eq!(Sound::of(&three, muted, false), Sound::Mix(muted));
+        assert_eq!(Sound::of(&one, muted, true), Sound::First);
+        assert_eq!(Sound::of(&one, muted, false), Sound::Keep);
+        assert_eq!(fast_join_problem(&[a.clone(), b.clone()], muted), None);
+        // Clips without separate tracks don't care about the volumes.
+        assert!(!one_track(&[a.clone(), a], muted));
+        // Only a boost needs the limiter.
+        assert!(!muted.filter().contains("alimiter"));
+        assert!(Mix { pc: 1.5, ..same }.filter().contains("alimiter"));
     }
 
     #[test]
@@ -716,18 +901,19 @@ mod tests {
 
         // Pieces of one clip always join losslessly; other clips only when
         // their size, frame rate and formats match.
-        assert_eq!(fast_join_problem(&[a.clone(), b.clone()]), None);
+        let mix = Mix::default();
+        assert_eq!(fast_join_problem(&[a.clone(), b.clone()], mix), None);
         let mut other = probe_with(vec![0, 60], 120);
         other.path = PathBuf::from("other.mp4");
-        assert_eq!(fast_join_problem(&[a.clone(), Piece::whole(Arc::new(other.clone()))]), None);
+        assert_eq!(fast_join_problem(&[a.clone(), Piece::whole(Arc::new(other.clone()))], mix), None);
         other.width = 1280;
-        assert!(fast_join_problem(&[a.clone(), Piece::whole(Arc::new(other.clone()))]).is_some());
+        assert!(fast_join_problem(&[a.clone(), Piece::whole(Arc::new(other.clone()))], mix).is_some());
         other.width = 1920;
         other.audio_formats.clear();
-        assert!(fast_join_problem(&[a.clone(), Piece::whole(Arc::new(other.clone()))]).is_some());
+        assert!(fast_join_problem(&[a.clone(), Piece::whole(Arc::new(other.clone()))], mix).is_some());
         other.audio_formats = vec!["aac 48000 2".into()];
         other.fps = 30.0;
-        assert!(fast_join_problem(&[a, Piece::whole(Arc::new(other))]).is_some());
+        assert!(fast_join_problem(&[a, Piece::whole(Arc::new(other))], mix).is_some());
     }
 
     #[test]

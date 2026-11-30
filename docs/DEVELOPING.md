@@ -143,7 +143,7 @@ are in `.github/ISSUE_TEMPLATE`).
 ```powershell
 cargo test                                                         # unit tests (fast)
 cargo test --release --test reliability -- --ignored --nocapture   # 50-clip tests (~2 min)
-cargo test --release --test trimmer -- --ignored --nocapture       # trim exactness, preview sound, joins (~35 s)
+cargo test --release --test trimmer -- --ignored --nocapture --test-threads=1 # trim exactness, preview sound, joins, separate tracks, HEVC, timeline pictures (~90 s)
 cargo test --release --test recording -- --ignored --nocapture     # long recordings: snapshot + stop (~15 s)
 cargo test --release --test audio_capture -- --ignored --nocapture # apps on two devices, mic (plays quiet tones)
 cargo test --release --test window_capture -- --ignored --nocapture # "only this app": covered, minimized, resized (stretched), closed, reopened (~20 s)
@@ -156,7 +156,8 @@ The window tests show small windows in the corner of the primary monitor
 monitor). `usage` only records and prints frame counts: read the process's
 CPU time, memory and handles, and the `Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine`
 WMI counters (locale independent) for its pid and its ffmpeg child, while
-it runs. `SNAG_USAGE_PREVIEW=1` also makes Live-tab preview frames (not
+it runs. `SNAG_TEST_HEVC=1` runs the 50-clip tests in
+HEVC. `SNAG_USAGE_PREVIEW=1` also makes Live-tab preview frames (not
 while Snag itself runs: they go to its real preview block).
 
 * `fifty_clips_synthetic`: records a synthetic 1080p60 source whose every
@@ -185,7 +186,7 @@ average save time 0.65 s. Trims: frame-exact in both modes, audio kept in sync.
 |---|---|---|
 | `snag.exe` (core) | tray icon, hotkeys, focus tracking, capture, audio, replay buffer | always running, so it has no window, no GPU UI context, no fonts |
 | `snag.exe --ui` | egui window: trimmer, settings, quality, themes | started on demand, exits when closed. An egui window costs ~80 MB, which only matters while you're looking at it |
-| `ffmpeg.exe` (sidecar) | H.264 + AAC encoding, segment writing | v1 encoder; swappable (see below) |
+| `ffmpeg.exe` (sidecar) | H.264 (or HEVC) + AAC encoding, segment writing | v1 encoder; swappable (see below) |
 
 The core and UI talk over the UI's stdin/stdout, one JSON message per line
 (`src/app/ipc.rs`), so there are no sockets or files to clean up.
@@ -221,6 +222,26 @@ The core and UI talk over the UI's stdin/stdout, one JSON message per line
   delivers no audio at all; those stretches are filled with silence so the
   track stays continuous. Audio is delayed by the video's one-frame capture
   latency so sound lines up with the picture.
+* **Separate tracks** (`settings.audio.separate_tracks`, on by default):
+  the mixer keeps the microphone and everything else apart (`TrackMixer`)
+  and sends one 6-channel stream; ffmpeg splits it into three AAC tracks:
+  the mix ("All sound", first and default, so any player plays it), "PC
+  sound" and "Microphone". One pipe and one input, because ffmpeg
+  synchronizes inputs with each other (see "Audio goes in" below). The
+  editor recognizes such clips by the tracks' handler names
+  (`audio::TRACK_NAMES`). Changing a volume there saves **one** remixed
+  track: a muted voice isn't hidden in the file, it's gone from it.
+* **HEVC** (`settings.video.hevc`, off by default): the same encoder with
+  its HEVC variant at 75 % of the H.264 bitrate (`encode::video_kbps`),
+  tagged `hvc1` (what Apple players expect). It's only offered when a
+  startup test encode works (`HardwareInfo::hevc`), and only on hardware
+  encoders: software x265 costs too much CPU while gaming. Measured on an RTX 3070 Ti: equal
+  quality (VMAF) needs about 90 % of the bitrate, at 75 % it loses 0.5-1.5
+  points, far below what the eye can see.
+* **Timeline pictures** (`trimmer/filmstrip.rs`): a below-normal-priority
+  worker decodes at most 40 keyframes at thumbnail size, once per opened
+  clip: in one ffmpeg run up to 120 keyframes, else with one seek each, so
+  an hour of video isn't read for it. Then nothing runs.
 * **Keyframes**: an IDR keyframe exactly every second, no B-frames, scene-cut
   detection off. Every segment, and therefore every clip, starts on a
   clean frame.
@@ -275,10 +296,10 @@ ffmpeg details that matter (all measured; see comments in `src/encode/ffmpeg.rs`
 | `capture/` | monitors, D3D11 device, WGC session (monitor or one window), GPU NV12 converter, screenshots, app window list (`window.rs`) | 1 capture |
 | `encode/` | `VideoEncoder` trait, ffmpeg sidecar, encoder detection | 1 capture |
 | `buffer/` | pacer + recorder + audio thread, frame sources, HLS playlist, clip saving | 2 buffer + clips |
-| `audio/` | WASAPI loopback capture, mixing (volumes up to 200 %: boosted sources get a soft limiter, `mixer::boost`), test beep source | audio |
+| `audio/` | WASAPI loopback capture, mixing (volumes up to 200 %: boosted sources get a soft limiter, `mixer::boost`; microphone and PC sound kept apart for separate tracks, `TrackMixer`), test beep source | audio |
 | `hotkeys/`, `app/` | hotkey parsing/registration, keyboard hook; core process (tray, focus hook, controller, IPC) | 3 hotkeys |
 | `sound.rs` | clip sound via `PlaySound` (no audio thread while idle) | 3 hotkeys |
-| `trimmer/`, `ui/trimmer_tab.rs` | probe, preview decoder, fast/precise export of an edit (pieces of one or more clips: one trimmed clip, one joined `_edit` clip via the concat demuxer with per-part `duration`/`outpoint` so video stays frame-exact at joins, or one file per piece); the clip editor UI (split, remove, reorder, "Add clip" from the library, undo/redo of every change to the pieces) | 4 trimmer |
+| `trimmer/`, `ui/trimmer_tab.rs` | probe, preview decoder, fast/precise export of an edit (pieces of one or more clips: one trimmed clip, one joined `_edit` clip via the concat demuxer with per-part `duration`/`outpoint` so video stays frame-exact at joins, or one file per piece); the clip editor UI (split, remove, reorder, "Add clip" from the library, undo/redo of every change to the pieces; timeline pictures, `filmstrip.rs`; the volumes of PC sound and voice, `Mix`) | 4 trimmer |
 | `library.rs`, `ui/library_tab.rs` | clip library (favorites, collections, upload records in `library.json`), cards, thumbnails, delete to the Recycle Bin, Uploads list, Streamable login | library |
 | `update.rs`, `ui/about.rs` | GitHub release check, installer download + SHA-256 check, silent install; Settings → About (version, build commit from `build.rs`, links) | updates |
 | `ui/whats_new.rs` | "What's new" dialog the first time the window opens after an update (built-in notes per version, `settings.ui.last_seen_version`; a fresh install marks its version as seen); also Settings → About → What's new. **Every release adds its notes at the top of `HISTORY`** (a unit test fails until the current version has some) | updates |
@@ -317,10 +338,12 @@ ffmpeg details that matter (all measured; see comments in `src/encode/ffmpeg.rs`
    faster.
 5. **Protected content and old exclusive-fullscreen games** may capture
    black (a Windows Graphics Capture restriction). Borderless windowed works.
-6. **HDR** is captured as 8-bit SDR; output is H.264 only.
+6. **HDR** is captured as 8-bit SDR; output is 8-bit H.264 or HEVC. Some
+   sites, apps and older players can't play HEVC.
 7. **AMD AMF and Intel Quick Sync** were only checked against ffmpeg's
    option list on the NVIDIA development PC. A startup test encode disables
-   any encoder that fails, so they fall back rather than break.
+   any encoder that fails, so they fall back rather than break (the same
+   goes for their HEVC variants).
 8. **Changing video settings restarts the buffer** (its contents are
    discarded; a running recording is saved first).
 9. **Long recordings** are remuxed into a normal MP4 when saved: that takes
@@ -331,6 +354,6 @@ ffmpeg details that matter (all measured; see comments in `src/encode/ffmpeg.rs`
 
 * In-process encoder (Media Foundation or the NVENC/AMF SDKs): no readback,
   no ffmpeg process.
-* HEVC/AV1 and HDR capture.
-* Editor: thumbnail filmstrip, hardware-decoded preview, crop/speed/filters.
+* AV1 and HDR capture.
+* Editor: hardware-decoded preview, crop/speed/filters.
 * Per-game profiles, window-only capture, auto-update, code signing.

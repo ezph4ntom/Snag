@@ -25,6 +25,7 @@ fn snapshot_and_stop_make_complete_files() {
     let rec = Recorder::start(
         RecorderConfig {
             encoder: enc.kind,
+            hevc: false,
             width: w,
             height: h,
             fps: 60,
@@ -35,6 +36,7 @@ fn snapshot_and_stop_make_complete_files() {
             session_dir: root.join("session"),
             gpu_upload: enc.gpu_upload,
             audio_bitrate_kbps: 160,
+            separate_audio: true,
         },
         source,
         Some(Box::new(|| Box::new(BeepSource::default()) as Box<dyn AudioSource>) as AudioSourceFactory),
