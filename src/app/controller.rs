@@ -403,9 +403,7 @@ impl Controller {
                     r.took.as_millis(),
                     if r.warnings.is_empty() { String::new() } else { format!("; {}", r.warnings.join("; ")) }
                 );
-                if self.settings.sound.enabled {
-                    crate::sound::play_clip_sound(self.settings.sound.file.as_deref(), self.settings.sound.volume);
-                }
+                // (The clip sound already played at the key press.)
                 self.note = format!(
                     "Saved {} ({:.0} s)",
                     r.path.file_name().unwrap_or_default().to_string_lossy(),
@@ -646,6 +644,12 @@ impl Controller {
             error_beep();
             return;
         };
+        // What the clip holds is settled by the moment of the press, so the
+        // sound says so right away rather than after the save (another second
+        // or two). A save that fails still beeps the error.
+        if self.settings.sound.enabled && rec.session.start_instant().is_some() {
+            crate::sound::play_clip_sound(self.settings.sound.file.as_deref(), self.settings.sound.volume);
+        }
         let _ = self.saver.send(SaveJob {
             session: rec.session.clone(),
             pressed_at,

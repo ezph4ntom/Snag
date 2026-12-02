@@ -249,13 +249,29 @@ The core and UI talk over the UI's stdin/stdout, one JSON message per line
   segments to `%LOCALAPPDATA%\Snag\buffer`. A segment only appears under
   its final name when it's complete, so a crash can't corrupt anything
   already written. Old segments are deleted automatically.
-* **Saving a clip** (`src/buffer/clip.rs`): wait for the segment containing
-  the key press to finish (at most 1 s, so the moment you pressed is
-  included), remux `init.mp4` + segments (read back to back by ffmpeg's
-  `concat:` protocol, so no joined copy is written first; more than 400
-  files fall back to joining them in a temp file) to a normal MP4 with the
-  index at the front (`+faststart`), and rename it into place. It never
-  touches the recording pipeline, so there's no hiccup.
+* **Saving a clip** (`src/buffer/clip.rs`): the clip sound plays at the key
+  press (the press settles what the clip holds; a failed save still beeps).
+  Then wait for the segment containing the key press to finish (at most
+  1 s, so the moment you pressed is included) and remux `init.mp4` +
+  segments to a normal MP4, written once: up to 400 files ffmpeg reads them
+  back to back itself (`concat:` protocol, which opens them all at once),
+  longer clips Snag pipes to it one file at a time. The index goes into
+  room reserved at the front (`-moov_size`, `index_room`: ~24 bytes per
+  frame or audio packet, ~0.2 % of the clip), so there's no `+faststart`
+  rewrite of the whole file. Compared with 0.8.0: half the disk writes up
+  to 400 segments, a third above (where a joined temp copy was written
+  first: a 10-minute clip wrote ~4 GB and could stall a PC), and 20-40 %
+  faster. Any failure falls back to the old way (joined copy +
+  `+faststart`). Then rename into place. It never touches the recording
+  pipeline's threads. `long_clips` (`--ignored` lib test) checks 30 s to
+  15 min against the old way, packet for packet.
+* **Opening a clip in the editor** (`trimmer::probe`): frame times and
+  keyframes come from the MP4's index (`trimmer/mp4index.rs`: ~1 MB for 10
+  minutes) instead of ffprobe listing every packet (which reads the whole
+  file). Plain MP4/MOV only (one video track, no fragments, at most one
+  edit containing every frame); anything else goes to ffprobe as before.
+  Same numbers as ffprobe (`matches_ffprobe` tests; `SNAG_INDEX_CHECK_DIR`
+  checks a folder of real clips).
 * **"Only one app" and hung windows**: Windows calls a window "not
   responding" when its message loop is stuck for 5 s, which games do while
   loading even though they keep drawing (Fortnite). `WgcSource` lets go of
@@ -299,7 +315,7 @@ ffmpeg details that matter (all measured; see comments in `src/encode/ffmpeg.rs`
 | `audio/` | WASAPI loopback capture, mixing (volumes up to 200 %: boosted sources get a soft limiter, `mixer::boost`; microphone and PC sound kept apart for separate tracks, `TrackMixer`), test beep source | audio |
 | `hotkeys/`, `app/` | hotkey parsing/registration, keyboard hook; core process (tray, focus hook, controller, IPC) | 3 hotkeys |
 | `sound.rs` | clip sound via `PlaySound` (no audio thread while idle) | 3 hotkeys |
-| `trimmer/`, `ui/trimmer_tab.rs` | probe, preview decoder, fast/precise export of an edit (pieces of one or more clips: one trimmed clip, one joined `_edit` clip via the concat demuxer with per-part `duration`/`outpoint` so video stays frame-exact at joins, or one file per piece); the clip editor UI (split, remove, reorder, "Add clip" from the library, undo/redo of every change to the pieces; timeline pictures, `filmstrip.rs`; the volumes of PC sound and voice, `Mix`) | 4 trimmer |
+| `trimmer/`, `ui/trimmer_tab.rs` | probe (frame times from the MP4 index, `mp4index.rs`), preview decoder, fast/precise export of an edit (pieces of one or more clips: one trimmed clip, one joined `_edit` clip via the concat demuxer with per-part `duration`/`outpoint` so video stays frame-exact at joins, or one file per piece); the clip editor UI (split, remove, reorder, "Add clip" from the library, undo/redo of every change to the pieces; timeline pictures, `filmstrip.rs`; the volumes of PC sound and voice, `Mix`) | 4 trimmer |
 | `library.rs`, `ui/library_tab.rs` | clip library (favorites, collections, upload records in `library.json`), cards, thumbnails, delete to the Recycle Bin, Uploads list, Streamable login | library |
 | `update.rs`, `ui/about.rs` | GitHub release check, installer download + SHA-256 check, silent install; Settings → About (version, build commit from `build.rs`, links) | updates |
 | `ui/whats_new.rs` | "What's new" dialog the first time the window opens after an update (built-in notes per version, `settings.ui.last_seen_version`; a fresh install marks its version as seen); also Settings → About → What's new. **Every release adds its notes at the top of `HISTORY`** (a unit test fails until the current version has some) | updates |

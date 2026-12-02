@@ -26,6 +26,15 @@ pub struct Notes {
 /// Newest first. The top entry must be the current version (tested).
 pub const HISTORY: &[Notes] = &[
     Notes {
+        version: "0.8.1",
+        new: &[
+            "The clip sound plays the moment you press the key.",
+            "Saving clips writes half as much to the disk and is a little faster.",
+            "Clips open in the editor faster: only the clip's index is read, not the whole file.",
+        ],
+        fixed: &["Saving clips longer than about 6 minutes no longer freezes the PC for a while."],
+    },
+    Notes {
         version: "0.8.0",
         new: &[
             "Editor: pictures along the timeline, to find a moment at a glance.",

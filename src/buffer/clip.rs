@@ -4,17 +4,25 @@
 //! 2. Wait for the segment containing the moment you pressed the key to be
 //!    finished (at most one segment length, ~1 s), so the clip includes it.
 //! 3. `init.mp4` + those segments, byte-concatenated, are a valid fragmented
-//!    MP4: ffmpeg reads them that way straight from the buffer (`concat:`).
-//! 4. Remux (no re-encode, ~0.3 s for a minute) into a regular MP4 with the
-//!    index at the front (`+faststart`) so it plays and seeks everywhere,
-//!    written as `.part` and renamed: a clip file is either complete or absent.
+//!    MP4: ffmpeg reads them that way straight from the buffer (`concat:`,
+//!    up to 400 files), or Snag hands them over through a pipe (longer clips).
+//! 4. Remux (no re-encode, ~0.2 s for a minute) into a regular MP4 with the
+//!    index at the front, so it plays and seeks everywhere. The index goes
+//!    into room reserved for it at the start (`-moov_size`), so the clip is
+//!    written once; `+faststart` would write it all a second time to move the
+//!    index there. Written as `.part` and renamed: a clip file is either
+//!    complete or absent.
 //!
-//! None of this touches the recording pipeline, so saving never causes a
-//! hiccup in the buffer.
+//! If that fails (room too small, an old ffmpeg...), the old way: a joined
+//! copy of the segments, remuxed with `+faststart`.
+//!
+//! None of this touches the recording pipeline's threads. A save reads and
+//! writes the clip's size once on disk.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -89,18 +97,10 @@ pub fn save_clip(session: &Session, pressed_at: Instant, seconds: f64, out_dir: 
     let names: Vec<&str> = std::iter::once(crate::encode::ffmpeg::INIT_SEGMENT)
         .chain(segs.iter().map(|s| s.file.as_str()))
         .collect();
-    let direct = concat_url(&names).map(|url| remux(std::ffi::OsStr::new(&url), &session.dir, &part, app));
-    match direct {
-        Some(Ok(())) => {}
-        Some(Err(e)) => {
-            log::warn!("saving straight from the buffer failed ({e:#}); joining the segments first");
-            remux_joined(session, &names, segs[0].seq, &part, app)?;
-        }
-        None => remux_joined(session, &names, segs[0].seq, &part, app)?,
-    }
+    let seconds_saved: f64 = segs.iter().map(|s| s.duration).sum();
+    write_clip(&session.dir, &names, &part, app, index_room(seconds_saved + seg_len, session.fps, session.audio))?;
     std::fs::rename(&part, &final_path).with_context(|| format!("finalizing {}", final_path.display()))?;
 
-    let seconds_saved: f64 = segs.iter().map(|s| s.duration).sum();
     let bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
     Ok(ClipResult {
         path: final_path,
@@ -123,43 +123,139 @@ pub fn tag_args(app: Option<&str>) -> Vec<String> {
     a
 }
 
+/// Remuxes the buffer files `names` (in `dir`, `init.mp4` first) into the
+/// clip `part`, writing it once (see the top of this file); if that fails,
+/// the old way.
+fn write_clip(dir: &Path, names: &[&str], part: &Path, app: Option<&str>, room: u64) -> Result<()> {
+    let one_pass = match concat_url(names) {
+        Some(url) => remux(std::ffi::OsStr::new(&url), dir, part, app, Index::Reserve(room)),
+        None => remux_piped(dir, names, part, app, room),
+    };
+    if let Err(e) = one_pass {
+        log::warn!("saving the clip in one pass failed ({e:#}); joining the segments first");
+        remux_joined(dir, names, part, app)?;
+    }
+    Ok(())
+}
+
+/// Bytes to reserve at the start of a clip for its index: Snag's clips need
+/// about 9 per video frame or audio packet (measured: 1.13 MB for 10 min of
+/// 60 fps with 3 sound tracks); 24 to be safe, about 0.2 % of a clip. Too
+/// little room fails the first try (then the old way saves it); too much
+/// only leaves some empty space in the file.
+fn index_room(seconds: f64, fps: u32, audio: bool) -> u64 {
+    const PER_PACKET: f64 = 24.0;
+    // AAC packets of 1024 samples, up to 3 tracks (all, PC sound, voice).
+    let audio_packets = if audio { 3.0 * crate::audio::SAMPLE_RATE as f64 / 1024.0 } else { 0.0 };
+    let packets = seconds.max(1.0) * (fps.max(1) as f64 + audio_packets);
+    (packets * PER_PACKET) as u64 + 64 * 1024
+}
+
+/// Where the remuxed file's index goes.
+enum Index {
+    /// Into this much room left at the start (the file is written once).
+    Reserve(u64),
+    /// At the end first, then moved to the start (the file is written twice).
+    Faststart,
+}
+
+impl Index {
+    fn args(&self) -> [String; 2] {
+        match self {
+            Index::Reserve(bytes) => ["-moov_size".into(), bytes.to_string()],
+            Index::Faststart => ["-movflags".into(), "+faststart".into()],
+        }
+    }
+}
+
 /// Most files ffmpeg's `concat:` protocol may open at once: it opens every
 /// part up front, and the C runtime allows 512 open files per process.
 const MAX_CONCAT_FILES: usize = 400;
 
 /// `concat:init.mp4|seg_000001.m4s|...`: ffmpeg reads the buffer files
 /// (relative to the session folder) back to back as one file, which is the
-/// fragmented MP4 we want, without writing a joined copy to disk first
-/// (half the disk writes of a save). None when there are too many files,
-/// or the command line would get too long.
+/// fragmented MP4 we want, without a joined copy on disk. None when there
+/// are too many files, or the command line would get too long.
 fn concat_url(names: &[&str]) -> Option<String> {
     let url = format!("concat:{}", names.join("|"));
     (names.len() <= MAX_CONCAT_FILES && url.len() < 30_000 && !names.iter().any(|n| n.contains('|'))).then_some(url)
 }
 
+/// Longer clips: Snag reads the buffer files one after another and hands
+/// them to ffmpeg through a pipe, so only one is open at a time and nothing
+/// extra is written. (Measured: as fast per GB as `concat:` within 25 %.)
+fn remux_piped(dir: &Path, names: &[&str], output: &Path, app: Option<&str>, room: u64) -> Result<()> {
+    let mut child = std::process::Command::new(crate::paths::ffmpeg_exe())
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+        .current_dir(dir)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i", "pipe:0", "-map", "0", "-c", "copy"])
+        .args(tag_args(app))
+        .args(Index::Reserve(room).args())
+        .args(["-f", "mp4"])
+        .arg(output)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("could not run ffmpeg for remux")?;
+    // Read ffmpeg's messages alongside, so it can never block on them.
+    let stderr = child.stderr.take();
+    let messages = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_string(&mut text);
+        }
+        text
+    });
+    let mut stdin = child.stdin.take().context("no ffmpeg stdin")?;
+    let fed = names.iter().try_for_each(|name| -> Result<()> {
+        let bytes = std::fs::read(dir.join(name)).with_context(|| format!("reading buffer file {name}"))?;
+        stdin.write_all(&bytes).context("ffmpeg stopped reading")
+    });
+    if fed.is_err() {
+        // Closing the pipe would look like the end of the clip: a shorter
+        // clip would be written. Stop ffmpeg first.
+        let _ = child.kill();
+    }
+    drop(stdin);
+    let status = child.wait().context("waiting for ffmpeg")?;
+    let messages = messages.join().unwrap_or_default();
+    let failed = match fed {
+        Err(e) => Some(format!("{e:#} {}", messages.trim())),
+        Ok(()) if !status.success() => Some(messages.trim().to_string()),
+        Ok(()) => None,
+    };
+    if let Some(why) = failed {
+        let _ = std::fs::remove_file(output);
+        bail!("remux failed: {}", why.trim());
+    }
+    Ok(())
+}
+
 /// The fallback: byte-concatenate the files into one temp file next to the
-/// buffer, then remux that.
-fn remux_joined(session: &Session, names: &[&str], first_seq: u64, part: &Path, app: Option<&str>) -> Result<()> {
-    let joined = session.dir.join(format!("clip_{first_seq}.tmp.mp4"));
+/// buffer, then remux that the old way.
+fn remux_joined(dir: &Path, names: &[&str], part: &Path, app: Option<&str>) -> Result<()> {
+    let first = names.get(1).copied().unwrap_or("clip");
+    let joined = dir.join(format!("clip_{}.tmp.mp4", first.trim_end_matches(".m4s")));
     let written = (|| -> Result<()> {
         let mut out = std::io::BufWriter::new(
             std::fs::File::create(&joined).with_context(|| format!("creating {}", joined.display()))?,
         );
         for name in names {
-            let bytes = std::fs::read(session.dir.join(name)).with_context(|| format!("reading buffer file {name}"))?;
+            let bytes = std::fs::read(dir.join(name)).with_context(|| format!("reading buffer file {name}"))?;
             out.write_all(&bytes)?;
         }
         out.flush()?;
         Ok(())
     })();
-    let result = written.and_then(|()| remux(joined.as_os_str(), &session.dir, part, app));
+    let result = written.and_then(|()| remux(joined.as_os_str(), dir, part, app, Index::Faststart));
     let _ = std::fs::remove_file(&joined);
     result
 }
 
 /// Remuxes `input` (a file, or an ffmpeg URL relative to `dir`) to `output`
 /// (an absolute path).
-fn remux(input: &std::ffi::OsStr, dir: &Path, output: &Path, app: Option<&str>) -> Result<()> {
+fn remux(input: &std::ffi::OsStr, dir: &Path, output: &Path, app: Option<&str>, index: Index) -> Result<()> {
     let out = std::process::Command::new(crate::paths::ffmpeg_exe())
         .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .current_dir(dir)
@@ -167,7 +263,8 @@ fn remux(input: &std::ffi::OsStr, dir: &Path, output: &Path, app: Option<&str>) 
         .arg(input)
         .args(["-map", "0", "-c", "copy"])
         .args(tag_args(app))
-        .args(["-movflags", "+faststart", "-f", "mp4"])
+        .args(index.args())
+        .args(["-f", "mp4"])
         .arg(output)
         .output()
         .context("could not run ffmpeg for remux")?;
@@ -180,17 +277,144 @@ fn remux(input: &std::ffi::OsStr, dir: &Path, output: &Path, app: Option<&str>) 
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_CONCAT_FILES, concat_url};
+    use super::{MAX_CONCAT_FILES, concat_url, index_room};
 
     #[test]
     fn concat_url_lists_the_buffer_files_in_order() {
         assert_eq!(concat_url(&["init.mp4", "seg_000007.m4s", "seg_000008.m4s"]).unwrap(), "concat:init.mp4|seg_000007.m4s|seg_000008.m4s");
         // A 15-minute buffer (the maximum) is too many files at once: the
-        // caller joins them on disk instead.
+        // caller pipes them to ffmpeg instead.
         let names: Vec<String> = (0..901).map(|i| format!("seg_{i:06}.m4s")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         assert!(concat_url(&names).is_none());
         assert!(concat_url(&names[..MAX_CONCAT_FILES]).is_some());
         assert!(concat_url(&["init.mp4", "a|b.m4s"]).is_none());
+    }
+
+    #[test]
+    fn index_room_fits_the_index_with_little_to_spare() {
+        // Measured: 10 min of 60 fps with 3 sound tracks needed 1 125 402
+        // bytes of index. The room must hold that with a good margin...
+        let ten_min = index_room(600.0, 60, true);
+        assert!(ten_min > 2 * 1_125_402, "{ten_min}");
+        // ...and stay a small part of the clip (2 min at 10 Mbps = 150 MB).
+        assert!(index_room(120.0, 60, true) < 150_000_000 / 200);
+        // More frames or sound tracks, more room; never nothing.
+        assert!(index_room(600.0, 144, true) > ten_min);
+        assert!(index_room(600.0, 60, false) < ten_min);
+        assert!(index_room(0.0, 0, false) > 0);
+    }
+}
+
+/// Saving long clips (`--ignored`: needs ffmpeg, writes ~1 GB in %TEMP%).
+#[cfg(test)]
+mod long_clips {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::Instant;
+
+    use super::{concat_url, index_room, write_clip};
+
+    /// A stand-in for the buffer: `seconds` 1 s fragmented-MP4 segments at
+    /// 60 fps, ~13 Mbps (small noisy pictures, quick to make) and 3 AAC
+    /// tracks, like Snag's.
+    fn fake_buffer(dir: &Path, seconds: u32) -> Vec<String> {
+        std::fs::create_dir_all(dir).unwrap();
+        let ok = Command::new(crate::paths::ffmpeg_exe())
+            .current_dir(dir)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "nullsrc=s=320x176:r=60,noise=alls=100:allf=t", "-f", "lavfi", "-i", "sine=440:r=48000"])
+            .args(["-t", &seconds.to_string(), "-map", "0:v", "-map", "1:a", "-map", "1:a", "-map", "1:a"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", "-g", "60", "-sc_threshold", "0", "-b:v", "13M"])
+            .args(["-maxrate", "13M", "-bufsize", "13M", "-threads", "3", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k"])
+            .args(["-f", "hls", "-hls_time", "1", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4"])
+            .args(["-hls_list_size", "0", "-hls_flags", "independent_segments", "-hls_segment_filename", "seg_%06d.m4s", "buffer.m3u8"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "making the test buffer failed");
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".m4s"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Every packet of every stream: time, size, flags and a hash of its data.
+    fn packets(path: &Path) -> String {
+        let out = Command::new(crate::paths::ffprobe_exe())
+            .args(["-v", "error", "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time,size,flags,data_hash"])
+            .args(["-show_data_hash", "md5", "-of", "csv"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// The top-level boxes of an MP4: the index (`moov`) must come before
+    /// the pictures and sound (`mdat`).
+    fn index_first(path: &Path) -> bool {
+        let data = std::fs::read(path).unwrap();
+        let mut at = 0;
+        while at + 8 <= data.len() {
+            let size = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+            match &data[at + 4..at + 8] {
+                b"moov" => return true,
+                b"mdat" => return false,
+                _ => {}
+            }
+            assert!(size >= 8, "bad box at {at}");
+            at += size;
+        }
+        false
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg, makes a 15-minute test buffer; run with --ignored"]
+    fn long_and_short_clips_are_written_once_and_whole() {
+        let dir: PathBuf = std::env::temp_dir().join(format!("snag-long-clips-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let all = fake_buffer(&dir, 905);
+        for seconds in [30usize, 399, 400, 600, 900] {
+            let names: Vec<&str> = std::iter::once("init.mp4").chain(all[5..5 + seconds].iter().map(String::as_str)).collect();
+            let piped = concat_url(&names).is_none();
+            // The old way, for comparison: a joined copy, then +faststart.
+            let old = dir.join(format!("old_{seconds}.mp4"));
+            super::remux_joined(&dir, &names, &old, Some("Test Game")).unwrap();
+            let new = dir.join(format!("new_{seconds}.mp4"));
+            let t = Instant::now();
+            write_clip(&dir, &names, &new, Some("Test Game"), index_room(seconds as f64 + 1.0, 60, true)).unwrap();
+            let took = t.elapsed();
+            let (old_size, new_size) = (std::fs::metadata(&old).unwrap().len(), std::fs::metadata(&new).unwrap().len());
+            println!(
+                "{seconds:4} s ({}): {took:?}, {:.1} MB, {:+.2} % size",
+                if piped { "pipe" } else { "concat" },
+                new_size as f64 / 1e6,
+                (new_size as f64 / old_size as f64 - 1.0) * 100.0
+            );
+            assert!(index_first(&new), "{seconds} s: index not at the front");
+            assert!(new_size < old_size + old_size / 100, "{seconds} s: too much room left");
+            assert_eq!(packets(&new), packets(&old), "{seconds} s: the clips differ");
+            // Nothing left behind in the buffer folder.
+            assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp.mp4")));
+            let _ = std::fs::remove_file(old);
+            let _ = std::fs::remove_file(new);
+        }
+        // Too little room: the old way still saves the clip.
+        let names: Vec<&str> = std::iter::once("init.mp4").chain(all[5..65].iter().map(String::as_str)).collect();
+        let out = dir.join("small_room.mp4");
+        write_clip(&dir, &names, &out, None, 1000).unwrap();
+        assert!(index_first(&out));
+        // A buffer file gone mid-save (deleted by the encoder): an error,
+        // never a shorter clip.
+        let mut broken: Vec<&str> = std::iter::once("init.mp4").chain(all[5..605].iter().map(String::as_str)).collect();
+        broken[300] = "seg_gone.m4s";
+        let out = dir.join("broken.mp4");
+        assert!(write_clip(&dir, &broken, &out, None, index_room(601.0, 60, true)).is_err());
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

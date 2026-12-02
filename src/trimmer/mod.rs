@@ -14,6 +14,7 @@
 
 pub mod audio;
 pub mod filmstrip;
+pub mod mp4index;
 pub mod player;
 
 use std::io::{BufRead, BufReader};
@@ -118,12 +119,18 @@ impl ClipProbe {
 
 /// Reads frame timestamps, keyframe flags, size and frame rate.
 pub fn probe(path: &Path) -> Result<ClipProbe> {
+    // The frames' times from the file's index when it's a plain MP4 (about
+    // 1 MB read for 10 minutes); otherwise ffprobe lists every packet, which
+    // reads the whole file.
+    let indexed = mp4index::video_packets(path);
+    let stream = "stream=width,height,r_frame_rate,avg_frame_rate,codec_name,pix_fmt,profile,level";
+    let entries = match indexed {
+        Some(_) => format!("{stream}:format=start_time:format_tags=title"),
+        None => format!("{stream}:packet=pts_time,flags:format=start_time:format_tags=title"),
+    };
     let out = crate::win::hidden_command(crate::paths::ffprobe_exe())
         .args(["-v", "error", "-select_streams", "v:0"])
-        .args([
-            "-show_entries",
-            "stream=width,height,r_frame_rate,avg_frame_rate,codec_name,pix_fmt,profile,level:packet=pts_time,flags:format=start_time:format_tags=title",
-        ])
+        .args(["-show_entries", &entries])
         .args(["-of", "json"])
         .arg(path)
         .output()
@@ -147,17 +154,19 @@ pub fn probe(path: &Path) -> Result<ClipProbe> {
 
     // Packets come in decode order; sort by time to get display order
     // (identical for our clips, which have no B-frames).
-    let mut packets: Vec<(f64, bool)> = json["packets"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|p| {
-                    let t: f64 = p["pts_time"].as_str()?.parse().ok()?;
-                    Some((t, p["flags"].as_str().unwrap_or("").contains('K')))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut packets: Vec<(f64, bool)> = indexed.unwrap_or_else(|| {
+        json["packets"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| {
+                        let t: f64 = p["pts_time"].as_str()?.parse().ok()?;
+                        Some((t, p["flags"].as_str().unwrap_or("").contains('K')))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
     if packets.is_empty() {
         bail!("the file has no video frames");
     }
