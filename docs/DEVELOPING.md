@@ -316,10 +316,10 @@ ffmpeg details that matter (all measured; see comments in `src/encode/ffmpeg.rs`
 | `hotkeys/`, `app/` | hotkey parsing/registration, keyboard hook; core process (tray, focus hook, controller, IPC) | 3 hotkeys |
 | `sound.rs` | clip sound via `PlaySound` (no audio thread while idle) | 3 hotkeys |
 | `trimmer/`, `ui/trimmer_tab.rs` | probe (frame times from the MP4 index, `mp4index.rs`), preview decoder, fast/precise export of an edit (pieces of one or more clips: one trimmed clip, one joined `_edit` clip via the concat demuxer with per-part `duration`/`outpoint` so video stays frame-exact at joins, or one file per piece); the clip editor UI (split, remove, reorder, "Add clip" from the library, undo/redo of every change to the pieces; timeline pictures, `filmstrip.rs`; the volumes of PC sound and voice, `Mix`) | 4 trimmer |
-| `library.rs`, `ui/library_tab.rs` | clip library (favorites, collections, upload records in `library.json`), cards, thumbnails, delete to the Recycle Bin, Uploads list, Streamable login | library |
+| `library.rs`, `ui/library_tab.rs` | clip library (favorites, collections, upload records in `library.json`), cards (right-click: upload to Streamable or Litterbox), thumbnails, delete to the Recycle Bin, Uploads list, Streamable login | library |
 | `update.rs`, `ui/about.rs` | GitHub release check, installer download + SHA-256 check, silent install; Settings → About (version, build commit from `build.rs`, links) | updates |
 | `ui/whats_new.rs` | "What's new" dialog the first time the window opens after an update (built-in notes per version, `settings.ui.last_seen_version`; a fresh install marks its version as seen); also Settings → About → What's new. **Every release adds its notes at the top of `HISTORY`** (a unit test fails until the current version has some) | updates |
-| `upload/` | Streamable web-flow uploader, Litterbox, multipart HTTP over Windows TLS, Credential Manager | uploads |
+| `upload/` | Streamable web-flow uploader, Litterbox (its server errors, HTTP 5xx, become a plain "isn't working right now" on the Retry hover), multipart HTTP over Windows TLS, Credential Manager | uploads |
 | `ui/search.rs` | the settings search (keywords and synonyms per section) | settings |
 | `themes/`, `ui/appearance_tab.rs` | JSON themes, egui styling, hot reload; the theme picker in Settings → Appearance | 5 themes |
 | `tune/`, `ui/quality_tab.rs` | hardware detection, presets, recommendation | 6 auto-tune |

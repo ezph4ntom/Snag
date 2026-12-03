@@ -948,9 +948,16 @@ impl LibraryTab {
             actions.push(Action::Delete(path.clone()));
         }
         let upload = self.store.upload_of(&path).cloned();
+        let menu = ClipMenu {
+            favorite,
+            upload: upload.as_ref(),
+            can_delete,
+            streamable: ToStreamable::of(self.store.streamable.as_ref(), ident.1, seconds),
+            litterbox_hours: shared.settings.uploads.litterbox_hours,
+        };
         resp.on_hover_text("Open in the trimmer")
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .context_menu(|ui| clip_menu(ui, &path, favorite, upload.as_ref(), can_delete, actions));
+            .context_menu(|ui| clip_menu(ui, &path, &menu, actions));
     }
 
     /// Grid view: a big thumbnail, the title, then time/size | Upload | Trim.
@@ -1193,9 +1200,15 @@ impl LibraryTab {
             }
             Some(View::Failed(f)) => {
                 let litterbox_ok = f.can_litterbox && f.host != Some(Host::Litterbox);
-                let mut tip = format!("Upload failed: {}\nClick to try again.", f.error);
+                // A failed Litterbox upload can go to Streamable instead.
+                let streamable = ToStreamable::of(self.store.streamable.as_ref(), bytes, seconds);
+                let streamable_ok = f.host == Some(Host::Litterbox) && !matches!(streamable, ToStreamable::NotConnected);
+                let mut tip = format!("Upload failed: {}\n\nClick to try again.", f.error);
                 if litterbox_ok {
                     tip.push_str(" Right-click to use Litterbox instead.");
+                }
+                if streamable_ok {
+                    tip.push_str(" Right-click to upload to Streamable instead.");
                 }
                 let r = button(ui, "Retry", c.error.0).on_hover_text(tip);
                 if r.clicked() {
@@ -1208,6 +1221,10 @@ impl LibraryTab {
                     }
                     if litterbox_ok && ui.button("Upload to Litterbox instead").clicked() {
                         actions.push(Action::Upload(path.to_path_buf(), Some(Host::Litterbox)));
+                        ui.close();
+                    }
+                    if streamable_ok && ui.button("Upload to Streamable instead").on_hover_text(streamable.tip()).clicked() {
+                        actions.push(Action::Upload(path.to_path_buf(), Some(Host::Streamable)));
                         ui.close();
                     }
                     if ui.button("Dismiss").clicked() {
@@ -1587,9 +1604,54 @@ fn day_label(t: &LocalTime, today: i64) -> String {
 }
 
 /// A clip's right-click menu (every view).
-/// `can_delete`: the clip is in Snag's clips folder (imported folders'
-/// files aren't deleted from here).
-fn clip_menu(ui: &mut egui::Ui, path: &Path, favorite: bool, upload: Option<&UploadRecord>, can_delete: bool, actions: &mut Vec<Action>) {
+/// What "Upload to Streamable" can do for a clip.
+enum ToStreamable {
+    /// No account connected: the item is greyed out.
+    NotConnected,
+    Fits,
+    /// Bigger or longer than the plan allows: still offered (the limits
+    /// are Streamable's to enforce), with a warning saying the plan's.
+    TooBig(String),
+}
+
+impl ToStreamable {
+    fn of(plan: Option<&crate::upload::streamable::Plan>, bytes: u64, seconds: Option<f64>) -> ToStreamable {
+        use crate::upload::streamable::FREE_MAX_SECONDS;
+        match plan {
+            None => ToStreamable::NotConnected,
+            Some(_) if crate::upload::choose_host(bytes, seconds, plan) == Ok(Host::Streamable) => ToStreamable::Fits,
+            Some(p) => ToStreamable::TooBig(match p.free {
+                true => format!("{}: up to {} MB and {} min", p.name, p.max_bytes / 1_000_000, FREE_MAX_SECONDS as u64 / 60),
+                false => format!("{}: up to {} MB", p.name, p.max_bytes / 1_000_000),
+            }),
+        }
+    }
+
+    /// The hover text for an upload to Streamable.
+    fn tip(&self) -> String {
+        match self {
+            ToStreamable::NotConnected => "Connect your Streamable account in Settings > Uploads first".into(),
+            ToStreamable::Fits => "Upload to Streamable and copy the link".into(),
+            ToStreamable::TooBig(limits) => format!(
+                "Bigger or longer than your Streamable plan allows ({limits}), so Streamable will probably refuse it. Trim it in the editor to make it smaller."
+            ),
+        }
+    }
+}
+
+/// What a clip's right-click menu needs to know.
+struct ClipMenu<'a> {
+    favorite: bool,
+    upload: Option<&'a UploadRecord>,
+    /// The clip is in Snag's clips folder (imported folders' files aren't
+    /// deleted from here).
+    can_delete: bool,
+    streamable: ToStreamable,
+    litterbox_hours: u32,
+}
+
+fn clip_menu(ui: &mut egui::Ui, path: &Path, menu: &ClipMenu, actions: &mut Vec<Action>) {
+    let ClipMenu { favorite, upload, can_delete, .. } = *menu;
     if ui.button("Open in the trimmer").clicked() {
         actions.push(Action::Open(path.to_path_buf()));
         ui.close();
@@ -1617,7 +1679,17 @@ fn clip_menu(ui: &mut egui::Ui, path: &Path, favorite: bool, upload: Option<&Upl
             ui.close();
         }
     }
-    if ui.button("Upload to Litterbox (temporary link)").clicked() {
+    // Streamable first: it's the usual host (the card's Upload button picks
+    // it whenever the clip fits the plan).
+    let connected = !matches!(menu.streamable, ToStreamable::NotConnected);
+    let item = ui.add_enabled(connected, egui::Button::new("Upload to Streamable"));
+    let item = if connected { item.on_hover_text(menu.streamable.tip()) } else { item.on_disabled_hover_text(menu.streamable.tip()) };
+    if item.clicked() {
+        actions.push(Action::Upload(path.to_path_buf(), Some(Host::Streamable)));
+        ui.close();
+    }
+    let tip = format!("Anonymous link, kept for {} h", menu.litterbox_hours);
+    if ui.button("Upload to Litterbox").on_hover_text(tip).clicked() {
         actions.push(Action::Upload(path.to_path_buf(), Some(Host::Litterbox)));
         ui.close();
     }

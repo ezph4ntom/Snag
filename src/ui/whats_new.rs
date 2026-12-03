@@ -26,6 +26,13 @@ pub struct Notes {
 /// Newest first. The top entry must be the current version (tested).
 pub const HISTORY: &[Notes] = &[
     Notes {
+        version: "0.8.2",
+        new: &["Right-click a clip to choose: Upload to Streamable or Upload to Litterbox."],
+        fixed: &[
+            "When Litterbox is down, hovering Retry says so plainly (no more error page), and right-clicking it offers Streamable instead.",
+        ],
+    },
+    Notes {
         version: "0.8.1",
         new: &[
             "The clip sound plays the moment you press the key.",
