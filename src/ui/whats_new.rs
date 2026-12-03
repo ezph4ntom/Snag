@@ -26,6 +26,14 @@ pub struct Notes {
 /// Newest first. The top entry must be the current version (tested).
 pub const HISTORY: &[Notes] = &[
     Notes {
+        version: "0.8.3",
+        new: &["Editor: a bigger video. The sound sliders sit beside the pieces, and the save buttons share a row when there's room."],
+        fixed: &[
+            "Clips up to 256 MB (as Windows shows sizes) now go to Streamable on the free plan, not Litterbox: Snag counted Streamable's limit too strictly.",
+            "Editor: \"Start, End, Length\" no longer splits in the middle on a narrow window.",
+        ],
+    },
+    Notes {
         version: "0.8.2",
         new: &["Right-click a clip to choose: Upload to Streamable or Upload to Litterbox."],
         fixed: &[

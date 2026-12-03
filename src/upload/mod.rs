@@ -3,8 +3,9 @@
 //! polls [`Uploader`] for progress and results.
 //!
 //! Routing: signed in to Streamable and the clip fits the plan -> Streamable.
-//! Not signed in, or bigger/longer than the plan allows (free: 250 MB,
-//! 10 min) -> Litterbox. Over 1 GB -> refused ("trim it first").
+//! Not signed in, or bigger/longer than the plan allows (free: 268,435,456
+//! bytes = 256 MB as Windows counts, 10 min) -> Litterbox. Over 1 GB ->
+//! refused ("trim it first").
 
 pub mod credentials;
 pub mod http;
@@ -252,6 +253,13 @@ mod tests {
         assert_eq!(choose_host(50 * MB, Some(30.0), None), Ok(Host::Litterbox), "not signed in");
         assert_eq!(choose_host(50 * MB, Some(30.0), Some(&free())), Ok(Host::Streamable));
         assert_eq!(choose_host(300 * MB, Some(30.0), Some(&free())), Ok(Host::Litterbox), "too big for free");
+        // A clip Streamable's website took on the free plan (shown as 244 MB).
+        assert_eq!(choose_host(255_611_785, Some(97.0), Some(&free())), Ok(Host::Streamable));
+        assert_eq!(choose_host(268_435_456, Some(97.0), Some(&free())), Ok(Host::Streamable), "exactly the limit");
+        assert_eq!(choose_host(268_435_457, Some(97.0), Some(&free())), Ok(Host::Litterbox), "one byte over");
+        // A free plan saved by 0.8.2 or older gets the right limit back.
+        let old = Plan { name: "Free".into(), free: true, max_bytes: 250 * MB };
+        assert_eq!(choose_host(255_611_785, Some(97.0), Some(&old.repaired())), Ok(Host::Streamable));
         assert_eq!(choose_host(50 * MB, Some(700.0), Some(&free())), Ok(Host::Litterbox), "too long for free");
         let pro = Plan { name: "Pro".into(), free: false, max_bytes: 10_000 * MB };
         assert_eq!(choose_host(1_200 * MB, Some(1800.0), Some(&pro)), Ok(Host::Streamable), "paid plans take big files");

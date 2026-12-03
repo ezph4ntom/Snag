@@ -358,6 +358,10 @@ pub struct TrimmerTab {
     confirm_overwrite: bool,
     /// Height the controls under the preview took last frame.
     controls_h: f32,
+    /// Width the Mode + save buttons took last frame, all on one row.
+    save_w: f32,
+    /// They shared the selection's row last frame.
+    save_inline: bool,
 }
 
 fn fmt_time(t: f64) -> String {
@@ -419,6 +423,8 @@ impl TrimmerTab {
             message: None,
             confirm_overwrite: false,
             controls_h: 300.0,
+            save_w: 620.0,
+            save_inline: false,
         }
     }
 
@@ -719,22 +725,48 @@ impl TrimmerTab {
         }
         timeline(ui, l, &colors, mode, shared.theme.corner_radius, short);
 
-        // ---- pieces ------------------------------------------------------------
+        // ---- pieces, and the clip's own sound beside them when it fits ----------
+        // (on its own row under them otherwise): the rows saved go to the
+        // preview.
         ui.add_space(6.0);
-        if pieces_strip(ui, l, &colors, mode, !adding && !busy, short) {
-            open_picker = true;
-        }
-
-        // ---- the clip's own sound ----------------------------------------------
-        if l.pieces.iter().any(|p| p.probe.separate_audio) {
-            mix_row(ui, l, shared, short);
+        let has_mix = l.pieces.iter().any(|p| p.probe.separate_audio);
+        let can_add = !adding && !busy;
+        const MIX_GAP: f32 = 24.0;
+        if has_mix && pieces_width(ui, l.pieces.len()) + MIX_GAP + mix_width(ui) <= ui.available_width() {
+            ui.horizontal(|ui| {
+                if pieces_strip(ui, l, &colors, mode, can_add, short) {
+                    open_picker = true;
+                }
+                ui.add_space(MIX_GAP);
+                ui.vertical(|ui| {
+                    // Level with the middle of the cards.
+                    ui.add_space(((card_size(short).y - 28.0) / 2.0).max(0.0));
+                    mix_row(ui, l, shared, short);
+                });
+            });
+        } else {
+            if pieces_strip(ui, l, &colors, mode, can_add, short) {
+                open_picker = true;
+            }
+            if has_mix {
+                mix_row(ui, l, shared, short);
+            }
         }
 
         // ---- selection info + export -----------------------------------------
         let piece = l.piece().clone();
         let eff = piece.first(mode);
         let join_problem = if several && mode == TrimMode::Fast { fast_join_problem(&l.pieces, l.mix) } else { None };
+        // The selection, then Mode + the save buttons on the same row when
+        // they fit (moving down whole when they don't), then the status.
+        let mut save = None;
+        let mut reveal = None;
+        let mut save_w = 0.0;
         ui.horizontal_wrapped(|ui| {
+            if self.save_inline {
+                // The small buttons and labels level with the save buttons.
+                ui.set_row_height(ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y);
+            }
             if ui.add_enabled(!l.undo.is_empty(), egui::Button::new("Undo").small()).on_hover_text("Undo the last change (Ctrl+Z)").clicked() {
                 l.undo(mode);
             }
@@ -754,78 +786,111 @@ impl TrimmerTab {
                 }
                 ui.label(RichText::new(format!("Piece {} of {}:", l.sel + 1, l.pieces.len())).strong());
             }
-            ui.label(format!(
+            let info = format!(
                 "Start {}   End {}   Length {}",
                 fmt_time(p.time_of(eff)),
                 fmt_time(p.time_of(piece.end) + p.frame_duration()),
                 fmt_time(piece.seconds(mode))
-            ));
+            );
+            whole_label(ui, info);
             if mode == TrimMode::Fast && eff != piece.start {
-                ui.label(dim(shared, "(start snapped back to a keyframe)"));
+                whole_label(ui, dim(shared, "(start snapped back to a keyframe)"));
             }
             if several {
                 let total: f64 = l.pieces.iter().map(|p| p.seconds(mode)).sum();
-                ui.label(RichText::new(format!("Total {}", fmt_length(total))).strong());
+                whole_label(ui, RichText::new(format!("Total {}", fmt_length(total))).strong());
             }
-        });
-        ui.add_space(4.0);
-        let mut save = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Mode:");
-            ui.radio_value(&mut self.precise, false, "Fast")
+
+            // Mode + save buttons, all together here or on the next row.
+            // Their width is the sum of theirs (as measured last frame), so
+            // where they go doesn't change it.
+            let sp = ui.spacing().item_spacing.x;
+            let inline = ui.available_size_before_wrap().x >= self.save_w + 16.0;
+            if inline {
+                ui.separator();
+            } else {
+                ui.end_row();
+            }
+            if inline != self.save_inline {
+                // The row's height for the next frame.
+                self.save_inline = inline;
+                ui.ctx().request_repaint();
+            }
+            let mut w = |r: egui::Response| {
+                save_w += r.rect.width() + sp;
+                r
+            };
+            w(ui.label("Mode:"));
+            w(ui.radio_value(&mut self.precise, false, "Fast"))
                 .on_hover_text("Lossless and instant. Starts snap to the previous keyframe (one per second).");
-            ui.radio_value(&mut self.precise, true, "Precise")
+            w(ui.radio_value(&mut self.precise, true, "Precise"))
                 .on_hover_text("Frame-exact starts, and joins any clips. Re-encodes with your encoder at high bitrate (takes a few seconds).");
-            ui.separator();
+            w(ui.separator());
             let accent = |text: &str| egui::Button::new(RichText::new(text).color(colors.accent_text.0)).fill(colors.accent.0);
             if several {
-                let one = ui
-                    .add_enabled(!busy && join_problem.is_none(), accent("Save as one clip"))
+                let one = w(ui.add_enabled(!busy && join_problem.is_none(), accent("Save as one clip")))
                     .on_hover_text("Every piece in order, in a new file (the originals stay)");
                 if one.clicked() {
                     save = Some(Save::Joined);
                 }
-                if ui.add_enabled(!busy, egui::Button::new("Save each piece")).on_hover_text("One new file per piece").clicked() {
+                if w(ui.add_enabled(!busy, egui::Button::new("Save each piece"))).on_hover_text("One new file per piece").clicked() {
                     save = Some(Save::Separate);
                 }
             } else {
-                if ui.add_enabled(!busy, egui::Button::new("Save as new file")).clicked() {
+                if w(ui.add_enabled(!busy, egui::Button::new("Save as new file"))).clicked() {
                     save = Some(Save::Joined);
                 }
-                if ui.add_enabled(!busy, accent("Overwrite original")).clicked() {
+                if w(ui.add_enabled(!busy, accent("Overwrite original"))).clicked() {
                     self.confirm_overwrite = true;
                 }
             }
-            if ui.button("Show in folder").clicked() {
+            if w(ui.button("Show in folder")).clicked() {
                 crate::win::reveal_in_explorer(&p.path);
             }
-        });
-        // One status line, always there (so the preview doesn't jump when
-        // something shows up in it): export progress, the last result, why
-        // the clips can't be joined losslessly, or a clip being added.
-        let mut reveal = None;
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            if let Some(ex) = &self.export {
-                ui.add(egui::ProgressBar::new(ex.progress).desired_width(320.0).show_percentage());
-                if ui.button("Cancel").clicked() {
-                    ex.cancel.store(true, Ordering::Relaxed);
-                }
-            } else if let Some((msg, is_err, path)) = &self.message {
-                let col = if *is_err { colors.error.0 } else { colors.success.0 };
-                ui.add(egui::Label::new(RichText::new(msg).color(col)).truncate());
-                if let Some(p) = path {
-                    if ui.small_button("Show").clicked() {
-                        reveal = Some(p.clone());
-                    }
-                }
-            } else if let Some(why) = join_problem {
-                let text = format!("{why}, so they can only be joined in Precise mode.");
-                ui.add(egui::Label::new(RichText::new(text).color(colors.warning.0)).truncate());
-            } else if adding {
-                ui.spinner();
-                ui.label(dim(shared, "Adding clip..."));
+
+            // The status: export progress, the last result, why the clips
+            // can't be joined losslessly, or a clip being added. After the
+            // buttons when there's room, else on a line of its own; there
+            // even when empty, so the preview doesn't jump when something
+            // shows up in it.
+            if ui.available_size_before_wrap().x < STATUS_MIN_W {
+                ui.end_row();
             }
+            let status_w = ui.available_size_before_wrap().x;
+            ui.allocate_ui_with_layout(vec2(status_w, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_size(vec2(status_w, 26.0));
+                if let Some(ex) = &self.export {
+                    let bar_w = (status_w - 90.0).clamp(80.0, 320.0);
+                    ui.add(egui::ProgressBar::new(ex.progress).desired_width(bar_w).show_percentage());
+                    if ui.button("Cancel").clicked() {
+                        ex.cancel.store(true, Ordering::Relaxed);
+                    }
+                } else if let Some((msg, is_err, path)) = &self.message {
+                    let col = if *is_err { colors.error.0 } else { colors.success.0 };
+                    // Shortened to leave room for "Show" (hover: all of it).
+                    let show_w = match path {
+                        Some(_) => super::widgets::button_width(ui, "Show") + ui.spacing().item_spacing.x,
+                        None => 0.0,
+                    };
+                    let text_w = (ui.available_width() - show_w).max(40.0);
+                    ui.allocate_ui_with_layout(vec2(text_w, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(msg).color(col)).truncate());
+                    });
+                    if let Some(p) = path {
+                        if ui.small_button("Show").clicked() {
+                            reveal = Some(p.clone());
+                        }
+                    }
+                } else if let Some(why) = &join_problem {
+                    let text = format!("{why}, so they can only be joined in Precise mode.");
+                    ui.add(egui::Label::new(RichText::new(text).color(colors.warning.0)).truncate());
+                } else if adding {
+                    ui.spinner();
+                    ui.label(dim(shared, "Adding clip..."));
+                }
+            });
         });
+        self.save_w = save_w;
         if let Some(p) = reveal {
             crate::win::reveal_in_explorer(&p);
         }
@@ -1192,10 +1257,10 @@ fn mix_row(ui: &mut egui::Ui, l: &mut Loaded, shared: &Shared, short: bool) {
                 ui.end_row();
             }
             ui.label(label).on_hover_text(TIP);
-            if super::widgets::pill_slider_to(ui, &theme, value, Mix::MAX, 120.0).on_hover_text(TIP).changed() {
+            if super::widgets::pill_slider_to(ui, &theme, value, Mix::MAX, MIX_SLIDER_W).on_hover_text(TIP).changed() {
                 *value = (*value * 100.0).round() / 100.0;
             }
-            super::widgets::label_w(ui, &format!("{:.0} %", *value * 100.0), 44.0);
+            super::widgets::label_w(ui, &format!("{:.0} %", *value * 100.0), MIX_VALUE_W);
         };
         slider(ui, "PC sound", &mut l.mix.pc);
         slider(ui, "Your voice", &mut l.mix.mic);
@@ -1216,11 +1281,52 @@ fn mix_row(ui: &mut egui::Ui, l: &mut Loaded, shared: &Shared, short: bool) {
     ui.add_space(if short { 0.0 } else { 4.0 });
 }
 
+/// A piece's card in [`pieces_strip`] (flatter in a `short` window).
+fn card_size(short: bool) -> egui::Vec2 {
+    vec2(168.0, if short { 40.0 } else { 50.0 })
+}
+
+/// The narrowest the status goes after the save buttons (else it takes a
+/// line of its own). Long messages shorten to fit; hover shows them whole.
+const STATUS_MIN_W: f32 = 150.0;
+
+/// A label that never splits mid-text: on a narrow window it moves to the
+/// next row whole.
+fn whole_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) {
+    let text = text.into();
+    if ui.available_size_before_wrap().x < super::widgets::text_width(ui, text.clone(), egui::TextStyle::Body) {
+        ui.end_row();
+    }
+    ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend));
+}
+
+/// The "+ Add clip" card's width.
+const ADD_CARD_W: f32 = 120.0;
+
+/// How wide [`pieces_strip`] is with `n` pieces (it scrolls when wider than
+/// the window).
+fn pieces_width(ui: &egui::Ui, n: usize) -> f32 {
+    let sp = ui.spacing().item_spacing.x;
+    n as f32 * (card_size(false).x + 4.0 + sp) + ADD_CARD_W + sp
+}
+
+/// How wide [`mix_row`] is on one row (without the note it shows for clips
+/// recorded without separate tracks: that one may wrap).
+fn mix_width(ui: &egui::Ui) -> f32 {
+    let sp = ui.spacing().item_spacing.x;
+    let text = |t: &str| super::widgets::text_width(ui, t, egui::TextStyle::Body);
+    text("PC sound") + text("Your voice") + 2.0 * (MIX_SLIDER_W + MIX_VALUE_W) + super::widgets::button_width(ui, "Mute voice") + 7.0 * sp
+}
+
+const MIX_SLIDER_W: f32 = 120.0;
+const MIX_VALUE_W: f32 = 44.0;
+
 /// The pieces in order, as cards (click one to select it; flatter in a
 /// `short` window), then an "Add clip" card. Returns true when that was
 /// clicked.
 fn pieces_strip(ui: &mut egui::Ui, l: &mut Loaded, colors: &crate::themes::Colors, mode: TrimMode, can_add: bool, short: bool) -> bool {
-    let (card, head_y, sub_y) = if short { (vec2(168.0, 40.0), 4.0, 21.0) } else { (vec2(168.0, 50.0), 8.0, 28.0) };
+    let card = card_size(short);
+    let (head_y, sub_y) = if short { (4.0, 21.0) } else { (8.0, 28.0) };
     let mut clicked = None;
     let mut add = false;
     egui::ScrollArea::horizontal().id_salt("pieces").max_height(card.y + 6.0).show(ui, |ui| {
@@ -1262,7 +1368,7 @@ fn pieces_strip(ui: &mut egui::Ui, l: &mut Loaded, colors: &crate::themes::Color
                 ui.add_space(4.0);
             }
             // "+ Add clip": a dashed card after the pieces.
-            let (rect, resp) = ui.allocate_exact_size(vec2(120.0, card.y), if can_add { Sense::click() } else { Sense::hover() });
+            let (rect, resp) = ui.allocate_exact_size(vec2(ADD_CARD_W, card.y), if can_add { Sense::click() } else { Sense::hover() });
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_add, "Add clip..."));
             let p = ui.painter_at(rect.expand(1.0));
             if can_add && resp.hovered() {

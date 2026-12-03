@@ -1410,7 +1410,11 @@ impl LibraryTab {
                         }
                     });
                     let keep = if plan.free {
-                        format!("Free plan: clips up to 250 MB and 10 minutes, kept {} days.", streamable::FREE_KEEP_DAYS)
+                        format!(
+                            "Free plan: clips up to {} and 10 minutes, kept {} days.",
+                            fmt_bytes(streamable::FREE_MAX_BYTES),
+                            streamable::FREE_KEEP_DAYS
+                        )
                     } else {
                         "Paid plan: clips are kept until you delete them.".to_string()
                     };
@@ -1621,8 +1625,8 @@ impl ToStreamable {
             None => ToStreamable::NotConnected,
             Some(_) if crate::upload::choose_host(bytes, seconds, plan) == Ok(Host::Streamable) => ToStreamable::Fits,
             Some(p) => ToStreamable::TooBig(match p.free {
-                true => format!("{}: up to {} MB and {} min", p.name, p.max_bytes / 1_000_000, FREE_MAX_SECONDS as u64 / 60),
-                false => format!("{}: up to {} MB", p.name, p.max_bytes / 1_000_000),
+                true => format!("{}: up to {} and {} min", p.name, fmt_bytes(p.max_bytes), FREE_MAX_SECONDS as u64 / 60),
+                false => format!("{}: up to {}", p.name, fmt_bytes(p.max_bytes)),
             }),
         }
     }

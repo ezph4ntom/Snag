@@ -126,7 +126,10 @@ impl Library {
     }
 
     pub fn load() -> Library {
-        std::fs::read_to_string(Self::file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let mut lib: Library =
+            std::fs::read_to_string(Self::file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        lib.streamable = lib.streamable.map(Plan::repaired);
+        lib
     }
 
     /// Writes atomically (temp file + rename).

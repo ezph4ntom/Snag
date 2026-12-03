@@ -18,8 +18,14 @@ use super::http::{self, BROWSER_UA, Multipart, Progress};
 const LOGIN_URL: &str = "https://ajax.streamable.com/check";
 const API: &str = "https://api-f.streamable.com/api/v1";
 
-/// What Streamable's free plan allows per video.
-pub const FREE_MAX_BYTES: u64 = 250 * 1000 * 1000;
+/// How Streamable's website turns a plan's size limit (`plan_max_size`, in
+/// "GB") into bytes: it refuses a file over `plan_max_size * 1073741824`.
+const GIB: f64 = 1_073_741_824.0;
+/// What Streamable's free plan allows per video: 0.25 "GB" as its website
+/// counts (Streamable says "250 MB"; Windows and Snag show 256 MB).
+/// Before 0.8.3 Snag used 250,000,000 and sent clips of 239-256 MB that
+/// Streamable takes to Litterbox.
+pub const FREE_MAX_BYTES: u64 = 268_435_456;
 pub const FREE_MAX_SECONDS: f64 = 10.0 * 60.0;
 /// Free-plan videos are removed after this many days.
 pub const FREE_KEEP_DAYS: u64 = 90;
@@ -33,6 +39,17 @@ pub struct Plan {
     pub free: bool,
     /// Largest video the plan accepts.
     pub max_bytes: u64,
+}
+
+impl Plan {
+    /// A plan as saved in library.json, with the free limit as it is now
+    /// (Snag 0.8.2 and older saved 250,000,000 bytes, too strict).
+    pub fn repaired(mut self) -> Plan {
+        if self.free {
+            self.max_bytes = FREE_MAX_BYTES;
+        }
+        self
+    }
 }
 
 /// Raised when Streamable says the session isn't signed in.
@@ -91,7 +108,7 @@ impl Client {
         let name = v.get("plan_name").and_then(Value::as_str).unwrap_or("Free").to_string();
         let free = name.is_empty() || name.to_lowercase().contains("free") || name.to_lowercase() == "basic";
         let max_gb = v.get("plan_max_size").and_then(Value::as_f64).unwrap_or(0.0);
-        let max_bytes = if free || max_gb <= 0.0 { FREE_MAX_BYTES } else { (max_gb * 1e9) as u64 };
+        let max_bytes = if free || max_gb <= 0.0 { FREE_MAX_BYTES } else { (max_gb * GIB) as u64 };
         Ok(Plan { name: if name.is_empty() { "Free".into() } else { name }, free, max_bytes })
     }
 
