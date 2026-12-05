@@ -614,10 +614,6 @@ impl Piece {
         let b = Piece { probe: self.probe.clone(), start: frame, end: self.end };
         Some((a, b))
     }
-
-    pub fn same_clip(&self, other: &Piece) -> bool {
-        Arc::ptr_eq(&self.probe, &other.probe) || self.probe.path == other.probe.path
-    }
 }
 
 /// Why `pieces` can't be joined without re-encoding (None: they can).
@@ -906,7 +902,6 @@ mod tests {
         assert_eq!(b.frames(TrimMode::Fast), 120);
         assert_eq!(b.frames(TrimMode::Precise), 105);
         assert!((b.seconds(TrimMode::Precise) - 1.75).abs() < 1e-9);
-        assert!(a.same_clip(&b));
 
         // Pieces of one clip always join losslessly; other clips only when
         // their size, frame rate and formats match.

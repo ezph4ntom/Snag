@@ -3,7 +3,8 @@
 //!   rounded knob (used for volumes and the clip length); [`pill_slider_to`]
 //!   goes past 100 % (volume boost);
 //! * [`value_box`]: the number next to a slider, with a dimmer unit;
-//! * [`status_pill`]: "● Recording" style badges.
+//! * [`status_pill`]: "● Recording" style badges;
+//! * [`switch`]: an on/off switch.
 
 use eframe::egui::{self, Color32, CornerRadius, Rect, Response, Sense, Stroke, Vec2, pos2, vec2};
 
@@ -244,4 +245,18 @@ pub fn one_line(p: &egui::Painter, text: String, font: egui::FontId, color: Colo
     let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width);
     p.layout_job(job)
+}
+
+/// An on/off switch (the replay buffer's, the Clips tab's "App names").
+pub fn switch(ui: &mut egui::Ui, theme: &Theme, on: bool, label: &str) -> egui::Response {
+    let c = &theme.colors;
+    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 18.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, label));
+    let track = if on { c.accent.0 } else { c.widget_active.0 };
+    let track = if resp.hovered() { track.lerp_to_gamma(Color32::WHITE, 0.1) } else { track };
+    let p = ui.painter();
+    p.rect_filled(rect, 9.0, track);
+    let knob_x = if on { rect.right() - 9.0 } else { rect.left() + 9.0 };
+    p.circle_filled(pos2(knob_x, rect.center().y), 6.5, if on { c.accent_text.0 } else { c.text.0 });
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

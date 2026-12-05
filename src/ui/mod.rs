@@ -10,6 +10,7 @@ mod about;
 mod appearance_tab;
 mod chrome;
 mod dialogs;
+mod hover_preview;
 mod live_tab;
 mod quality_tab;
 mod library_tab;

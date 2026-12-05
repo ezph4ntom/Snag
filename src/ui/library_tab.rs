@@ -15,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, TextureOptions, pos2, vec2};
 use serde::{Deserialize, Serialize};
 
-use super::widgets::{fmt_bytes, fmt_duration};
+use super::hover_preview::{self, HoverPreview};
+use super::widgets::{fmt_bytes, fmt_duration, switch};
 use super::{Shared, dim};
 use crate::library::{ClipView, Host, Library, UploadRecord};
 use crate::upload::{Request, Uploader, View, credentials, litterbox, streamable};
@@ -32,6 +33,9 @@ const LIST_THUMB: egui::Vec2 = vec2(80.0, 45.0);
 const GAP: f32 = 14.0;
 /// A favourite's star.
 const STAR: Color32 = Color32::from_rgb(255, 196, 0);
+/// How long the mouse rests on a thumbnail before its preview starts (no
+/// ffmpeg for every card the mouse passes over).
+const PREVIEW_DELAY: Duration = Duration::from_millis(250);
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
@@ -137,12 +141,22 @@ enum Action {
     Copy(String),
     Cancel(PathBuf),
     Dismiss(PathBuf),
-    /// Switch the card title between the game and the file name.
+    /// Switch the card title between the app and the file name.
     ToggleName(PathBuf),
     StartRename(PathBuf),
     Rename(PathBuf, String),
     /// Ask to move the clip to the Recycle Bin.
     Delete(PathBuf),
+}
+
+/// The thumbnail under the mouse.
+struct Hover {
+    path: PathBuf,
+    since: Instant,
+    /// Last drawn hovered (the preview stops when it isn't any more).
+    seen: Instant,
+    /// Starts after `PREVIEW_DELAY`.
+    preview: Option<HoverPreview>,
 }
 
 #[derive(Default)]
@@ -177,10 +191,16 @@ pub struct LibraryTab {
     open_dialog: Option<Receiver<PathBuf>>,
     /// The link last copied, and when ("Copied!" on that button only).
     copied: Option<(String, Instant)>,
-    /// Cards showing the file name instead of the game.
+    /// Cards clicked to show the other name (the file name while the
+    /// "App names" switch is on, the app while it's off).
     show_file: std::collections::HashSet<PathBuf>,
+    /// Width of the filter row's right-hand tools last frame (the row
+    /// wraps them onto their own line when they don't fit beside the pills).
+    tools_w: f32,
     /// The file being renamed and the name typed so far.
     renaming: Option<(PathBuf, String)>,
+    /// The thumbnail under the mouse and its moving preview.
+    hover: Option<Hover>,
     frame: u64,
     login: LoginForm,
     /// The clip the "Move to the Recycle Bin?" dialog is about.
@@ -224,7 +244,9 @@ impl LibraryTab {
             open_dialog: None,
             copied: None,
             show_file: Default::default(),
+            tools_w: 360.0,
             renaming: None,
+            hover: None,
             frame: 0,
             login: LoginForm::default(),
             confirm_delete: None,
@@ -265,6 +287,11 @@ impl LibraryTab {
         }
         if self.uploader.logging_in() {
             ctx.request_repaint_after(Duration::from_millis(150));
+        }
+        // The Clips tab isn't drawn any more (another tab is open): no
+        // preview. (More than `PREVIEW_DELAY`: this runs before the tab.)
+        if self.hover.as_ref().is_some_and(|h| h.seen.elapsed() > Duration::from_secs(1)) {
+            self.hover = None;
         }
     }
 
@@ -312,7 +339,7 @@ impl LibraryTab {
         let mut list: Vec<&Clip> = self
             .clips
             .iter()
-            .filter(|c| c.path.extension().is_some_and(|x| ["mp4", "mkv", "mov", "m4v"].iter().any(|v| x.eq_ignore_ascii_case(v))))
+            .filter(|c| crate::library::is_video(&c.path))
             .collect();
         list.sort_by_key(|c| std::cmp::Reverse((c.when.day_number(), c.when.hour, c.when.minute, c.stamp)));
         list
@@ -331,8 +358,7 @@ impl LibraryTab {
             for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let path = e.path();
                 let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-                let video = path.extension().is_some_and(|x| ["mp4", "mkv", "mov", "m4v"].iter().any(|v| x.eq_ignore_ascii_case(v)));
-                if !video || name.starts_with('.') {
+                if !crate::library::is_video(&path) || name.starts_with('.') {
                     continue; // temp/partial files
                 }
                 let Ok(meta) = e.metadata() else { continue };
@@ -488,6 +514,7 @@ impl LibraryTab {
     /// Draws the library; returns a clip to open in the trimmer.
     pub fn ui(&mut self, ui: &mut egui::Ui, shared: &mut Shared) -> Option<PathBuf> {
         self.frame += 1;
+        let drawn_at = Instant::now();
         if self.last_scan.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
             self.scan(shared);
         }
@@ -518,6 +545,7 @@ impl LibraryTab {
         self.header(ui, shared);
         ui.add_space(12.0);
         if self.pane == Pane::Uploads {
+            self.hover = None;
             self.uploads_list(ui, shared);
             return open;
         }
@@ -643,9 +671,8 @@ impl LibraryTab {
                                     ClipView::List => self.list_row(ui, shared, i, item_w, &mut actions),
                                 }
                             });
-                            let c = &self.clips[i];
-                            if delete_key && c.collection.is_none() && row_ui.rect_contains_pointer(item.response.rect) {
-                                actions.push(Action::Delete(c.path.clone()));
+                            if delete_key && row_ui.rect_contains_pointer(item.response.rect) {
+                                actions.push(Action::Delete(self.clips[i].path.clone()));
                             }
                         }
                     }
@@ -656,6 +683,10 @@ impl LibraryTab {
                 start = end;
             }
         });
+        // No thumbnail under the mouse this frame: stop its preview.
+        if self.hover.as_ref().is_some_and(|h| h.seen < drawn_at) {
+            self.hover = None;
+        }
         self.trim_textures();
         for a in actions {
             match a {
@@ -719,7 +750,15 @@ impl LibraryTab {
         if self.trimmer_files.iter().any(|p| p == path) {
             return Some(format!("Can't delete {name}: the trimmer is using it. Wait for the export to finish."));
         }
-        crate::library::deletable(path, &shared.settings.clips_dir).err().map(|e| format!("Can't delete {name}: {e}."))
+        self.deletable(path, shared).err().map(|e| format!("Can't delete {name}: {e}."))
+    }
+
+    /// The library's guard (`library::deletable`) with the clips folder and
+    /// the folders added to the library.
+    fn deletable(&self, path: &Path, shared: &Shared) -> Result<PathBuf, String> {
+        let mut folders = vec![shared.settings.clips_dir.as_path()];
+        folders.extend(self.store.collections.iter().map(PathBuf::as_path));
+        crate::library::deletable(path, &folders)
     }
 
     /// Moves a clip to the Recycle Bin and forgets what the library knew
@@ -729,7 +768,7 @@ impl LibraryTab {
         if let Some(why) = self.why_not_delete(path, shared) {
             return Err(why);
         }
-        let real = crate::library::deletable(path, &shared.settings.clips_dir)?;
+        let real = self.deletable(path, shared)?;
         let ident = self.clips.iter().find(|c| c.path == path).map(|c| (c.stamp, c.size));
         crate::win::recycle(&real).map_err(|e| format!("Couldn't delete {}: {e:#}", Self::file_name(path)))?;
         log::info!("moved {} to the Recycle Bin", path.display());
@@ -812,6 +851,7 @@ impl LibraryTab {
         let theme = shared.theme.clone();
         let mut remove = None;
         let mut view = self.store.view;
+        let mut app_names = self.store.app_names;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             for (f, name) in [(Filter::All, "All"), (Filter::Today, "Today"), (Filter::Week, "This week"), (Filter::Favorites, "Favorites")] {
@@ -845,7 +885,13 @@ impl LibraryTab {
             if ui.add(add).on_hover_text("Show another folder of videos here, as its own group").clicked() && self.picking.is_none() {
                 self.picking = Some(super::dialogs::pick_folder(&shared.settings.clips_dir));
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // View, sort and names on the right; on their own line when
+            // they don't fit beside the pills.
+            if ui.available_size_before_wrap().x < self.tools_w {
+                ui.end_row();
+            }
+            let tools = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let right = ui.max_rect().right();
                 view_switch(ui, &theme, &mut view);
                 ui.add_space(8.0);
                 egui::ComboBox::from_id_salt("library-sort").selected_text(format!("Sort: {}", self.sort.label())).show_ui(ui, |ui| {
@@ -853,11 +899,30 @@ impl LibraryTab {
                         ui.selectable_value(&mut self.sort, s, s.label());
                     }
                 });
+                ui.add_space(14.0);
+                let tip = "Show the app each clip came from instead of the file name.\nClick a clip's name to see the other one.";
+                let label = ui.add(egui::Label::new(RichText::new("App names").color(theme.colors.text_dim.0)).sense(Sense::click()));
+                ui.add_space(6.0);
+                let flip = switch(ui, &theme, app_names, "App names").on_hover_text(tip).clicked();
+                if flip || label.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    app_names = !app_names;
+                }
+                right - ui.min_rect().left()
             });
+            let w = tools.inner.ceil();
+            if (w - self.tools_w).abs() > 0.5 {
+                self.tools_w = w;
+                ui.ctx().request_repaint();
+            }
         });
         if view != self.store.view {
             self.store.view = view;
             self.store.save();
+        }
+        if app_names != self.store.app_names {
+            self.store.app_names = app_names;
+            self.store.save();
+            self.show_file.clear(); // every card follows the switch again
         }
         if let Some(k) = remove {
             self.store.collections.remove(k);
@@ -867,9 +932,10 @@ impl LibraryTab {
         }
     }
 
-    /// A clip's thumbnail with its overlays: play on hover, and (unless
-    /// `small`) the length, "Trimmed" and the favourite star. Click opens
-    /// the trimmer; right-click shows the clip's menu.
+    /// A clip's thumbnail with its overlays: a moving preview while the
+    /// mouse rests on it, and (unless `small`) the length, "Trimmed" and the
+    /// favourite star. Click opens the trimmer; right-click shows the clip's
+    /// menu.
     fn thumbnail(&mut self, ui: &mut egui::Ui, shared: &Shared, i: usize, size: egui::Vec2, small: bool, actions: &mut Vec<Action>) {
         let c = shared.theme.colors.clone();
         let clip = &self.clips[i];
@@ -877,7 +943,6 @@ impl LibraryTab {
         let seconds = self.seconds(clip);
         let favorite = self.store.favorites.contains(&path);
         let (tag, ident) = (clip.tag, (clip.stamp, clip.size));
-        let can_delete = clip.collection.is_none();
         let radius = if small { 6.0 } else { 10.0 };
 
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -904,15 +969,46 @@ impl LibraryTab {
         }
         let hovered = resp.hovered();
         if hovered {
-            let (r, k) = if small { (12.0, 0.55) } else { (22.0, 1.0) };
+            // The moving preview, once the mouse has rested a moment.
+            let now = Instant::now();
+            if self.hover.as_ref().is_some_and(|h| h.path != path) {
+                self.hover = None;
+            }
+            let h = self.hover.get_or_insert_with(|| Hover { path: path.clone(), since: now, seen: now, preview: None });
+            h.seen = now;
+            if h.preview.is_none() {
+                let wait = PREVIEW_DELAY.saturating_sub(h.since.elapsed());
+                if wait.is_zero() {
+                    let px = hover_preview::decode_size(rect.size() * ui.ctx().pixels_per_point());
+                    h.preview = Some(HoverPreview::start(&path, seconds, px));
+                } else {
+                    ui.ctx().request_repaint_after(wait);
+                }
+            }
+            let shown = h.preview.as_mut().and_then(|pv| pv.frame(ui.ctx()));
+            if let Some((tex, position)) = shown {
+                p.add(
+                    egui::epaint::RectShape::filled(rect, radius, Color32::WHITE)
+                        .with_texture(tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
+                );
+                if !small {
+                    // Where in the clip it is.
+                    let bar = Rect::from_min_max(pos2(rect.left() + 12.0, rect.bottom() - 5.0), pos2(rect.right() - 12.0, rect.bottom() - 2.0));
+                    p.rect_filled(bar, 1.5, Color32::from_white_alpha(60));
+                    p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * position, bar.height())), 1.5, c.accent.0);
+                }
+            } else {
+                // A play button until the preview has a picture.
+                let (r, k) = if small { (12.0, 0.55) } else { (22.0, 1.0) };
+                p.circle_filled(rect.center(), r, Color32::from_black_alpha(140));
+                let ctr = rect.center();
+                p.add(Shape::convex_polygon(
+                    vec![ctr + vec2(-6.0, -9.0) * k, ctr + vec2(10.0, 0.0) * k, ctr + vec2(-6.0, 9.0) * k],
+                    Color32::WHITE,
+                    Stroke::NONE,
+                ));
+            }
             p.rect_stroke(rect, radius, Stroke::new(2.0, c.accent.0), egui::StrokeKind::Inside);
-            p.circle_filled(rect.center(), r, Color32::from_black_alpha(140));
-            let ctr = rect.center();
-            p.add(Shape::convex_polygon(
-                vec![ctr + vec2(-6.0, -9.0) * k, ctr + vec2(10.0, 0.0) * k, ctr + vec2(-6.0, 9.0) * k],
-                Color32::WHITE,
-                Stroke::NONE,
-            ));
         }
         let mut star_clicked = false;
         if !small {
@@ -944,20 +1040,17 @@ impl LibraryTab {
         if resp.clicked() && !star_clicked {
             actions.push(Action::Open(path.clone()));
         }
-        if self.delete_key && can_delete && resp.has_focus() {
+        if self.delete_key && resp.has_focus() {
             actions.push(Action::Delete(path.clone()));
         }
         let upload = self.store.upload_of(&path).cloned();
         let menu = ClipMenu {
             favorite,
             upload: upload.as_ref(),
-            can_delete,
             streamable: ToStreamable::of(self.store.streamable.as_ref(), ident.1, seconds),
             litterbox_hours: shared.settings.uploads.litterbox_hours,
         };
-        resp.on_hover_text("Open in the trimmer")
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .context_menu(|ui| clip_menu(ui, &path, &menu, actions));
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand).context_menu(|ui| clip_menu(ui, &path, &menu, actions));
     }
 
     /// Grid view: a big thumbnail, the title, then time/size | Upload | Trim.
@@ -1068,8 +1161,9 @@ impl LibraryTab {
         });
     }
 
-    /// The card's title: the game (or "Clip 19:23"); click to show the file
-    /// name instead, which has a pen to rename the file.
+    /// The card's title: the file name (with a pen to rename the file) or,
+    /// with the "App names" switch on, the app it came from (or "Clip
+    /// 19:23"); click it to show the other one.
     fn title_row(&mut self, ui: &mut egui::Ui, shared: &Shared, path: &Path, title: &str, w: f32, actions: &mut Vec<Action>) {
         let c = &shared.theme.colors;
         let size = shared.theme.fonts.body;
@@ -1086,7 +1180,7 @@ impl LibraryTab {
             }
             return;
         }
-        let file = self.show_file.contains(path);
+        let file = self.store.app_names == self.show_file.contains(path);
         let shown = if file { path.file_stem().unwrap_or_default().to_string_lossy().into_owned() } else { title.to_string() };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -1098,7 +1192,7 @@ impl LibraryTab {
                 ui.add(label)
             })
             .inner;
-            let tip = if file { "Click to show the game" } else { "Click to show the file name" };
+            let tip = if file { "Click to show the app" } else { "Click to show the file name" };
             if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 actions.push(Action::ToggleName(path.to_path_buf()));
             }
@@ -1647,19 +1741,12 @@ impl ToStreamable {
 struct ClipMenu<'a> {
     favorite: bool,
     upload: Option<&'a UploadRecord>,
-    /// The clip is in Snag's clips folder (imported folders' files aren't
-    /// deleted from here).
-    can_delete: bool,
     streamable: ToStreamable,
     litterbox_hours: u32,
 }
 
 fn clip_menu(ui: &mut egui::Ui, path: &Path, menu: &ClipMenu, actions: &mut Vec<Action>) {
-    let ClipMenu { favorite, upload, can_delete, .. } = *menu;
-    if ui.button("Open in the trimmer").clicked() {
-        actions.push(Action::Open(path.to_path_buf()));
-        ui.close();
-    }
+    let ClipMenu { favorite, upload, .. } = *menu;
     if ui.button("Play").clicked() {
         actions.push(Action::Play(path.to_path_buf()));
         ui.close();
@@ -1697,13 +1784,11 @@ fn clip_menu(ui: &mut egui::Ui, path: &Path, menu: &ClipMenu, actions: &mut Vec<
         actions.push(Action::Upload(path.to_path_buf(), Some(Host::Litterbox)));
         ui.close();
     }
-    if can_delete {
-        ui.separator();
-        let red = ui.visuals().error_fg_color;
-        if ui.button(RichText::new("Delete").color(red)).on_hover_text("Move to the Recycle Bin (Delete key)").clicked() {
-            actions.push(Action::Delete(path.to_path_buf()));
-            ui.close();
-        }
+    ui.separator();
+    let red = ui.visuals().error_fg_color;
+    if ui.button(RichText::new("Delete").color(red)).on_hover_text("Move to the Recycle Bin (Delete key)").clicked() {
+        actions.push(Action::Delete(path.to_path_buf()));
+        ui.close();
     }
 }
 

@@ -79,18 +79,6 @@ fn mask_home(text: &str, home: &str) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn hides_the_user_folder() {
-        let home = r"C:\Users\Jane Doe";
-        let line = r"saved C:\Users\Jane Doe\Videos\Snag\Clip.mp4 and c:/users/jane doe/AppData/x";
-        assert_eq!(super::mask_home(line, home), r"saved %USERPROFILE%\Videos\Snag\Clip.mp4 and %USERPROFILE%/AppData/x");
-        assert_eq!(super::mask_home("nothing here", home), "nothing here");
-        assert_eq!(super::mask_home(r"Ärger in C:\Users\Jane Doe\ü", home), r"Ärger in %USERPROFILE%\ü");
-    }
-}
-
 /// Installs the logger. `name` becomes the file name (`core` -> `core.log`).
 /// Set `SNAG_LOG=debug` for verbose logs.
 pub fn init(name: &str) {
@@ -123,4 +111,16 @@ pub fn init(name: &str) {
         log::logger().flush();
         default_hook(info);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hides_the_user_folder() {
+        let home = r"C:\Users\Jane Doe";
+        let line = r"saved C:\Users\Jane Doe\Videos\Snag\Clip.mp4 and c:/users/jane doe/AppData/x";
+        assert_eq!(super::mask_home(line, home), r"saved %USERPROFILE%\Videos\Snag\Clip.mp4 and %USERPROFILE%/AppData/x");
+        assert_eq!(super::mask_home("nothing here", home), "nothing here");
+        assert_eq!(super::mask_home(r"Ärger in C:\Users\Jane Doe\ü", home), r"Ärger in %USERPROFILE%\ü");
+    }
 }

@@ -12,7 +12,7 @@
 
 use eframe::egui::{self, Color32, CornerRadius, Rect, RichText, Sense, TextureOptions, pos2, vec2};
 
-use super::widgets::{fmt_duration, status_pill};
+use super::widgets::{fmt_duration, status_pill, switch};
 use super::{Shared, dim};
 use crate::app::ipc::UiToCore;
 use crate::capture::window::AppWindow;
@@ -598,20 +598,6 @@ fn resize_grip(ui: &mut egui::Ui, rect: Rect, max_box: egui::Vec2, accent: Color
         return Some(by_h.max(by_w).clamp(MIN_PREVIEW_SIZE, 1.0));
     }
     None
-}
-
-/// An on/off switch (the replay buffer's).
-fn switch(ui: &mut egui::Ui, theme: &crate::themes::Theme, on: bool, label: &str) -> egui::Response {
-    let c = &theme.colors;
-    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 18.0), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, label));
-    let track = if on { c.accent.0 } else { c.widget_active.0 };
-    let track = if resp.hovered() { track.lerp_to_gamma(Color32::WHITE, 0.1) } else { track };
-    let p = ui.painter();
-    p.rect_filled(rect, 9.0, track);
-    let knob_x = if on { rect.right() - 9.0 } else { rect.left() + 9.0 };
-    p.circle_filled(pos2(knob_x, rect.center().y), 6.5, if on { c.accent_text.0 } else { c.text.0 });
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A white card with a bold title (the Daylight look), at least `min_h`

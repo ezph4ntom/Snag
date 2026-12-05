@@ -73,6 +73,9 @@ pub struct Library {
     pub streamable: Option<Plan>,
     /// How the Clips tab lays clips out.
     pub view: ClipView,
+    /// Clip cards show the app each clip came from (its game tag) instead
+    /// of the file name. Clicking a card's name still shows the other one.
+    pub app_names: bool,
 }
 
 /// The Clips tab's layouts.
@@ -87,18 +90,28 @@ pub enum ClipView {
     List,
 }
 
+/// The video types the Clips tab lists.
+const VIDEO_TYPES: [&str; 4] = ["mp4", "mkv", "mov", "m4v"];
+
+/// A video the Clips tab lists (by its extension).
+pub fn is_video(path: &Path) -> bool {
+    path.extension().is_some_and(|x| VIDEO_TYPES.iter().any(|v| x.eq_ignore_ascii_case(v)))
+}
+
 /// Checks that `path` is something the Clips tab may move to the Recycle
-/// Bin: an existing .mp4 or .png file inside `clips_dir` (after resolving
-/// `..` and links). Returns the resolved path.
-pub fn deletable(path: &Path, clips_dir: &Path) -> Result<PathBuf, String> {
-    let ok_ext = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("png"));
-    if !ok_ext {
-        return Err("only .mp4 and .png files can be deleted here".into());
+/// Bin: an existing video (any type the tab lists, made by Snag or not) or
+/// .png file directly inside one of the library's `folders` (the clips
+/// folder and the folders added to the library), after resolving `..` and
+/// links. Returns the resolved path.
+pub fn deletable(path: &Path, folders: &[&Path]) -> Result<PathBuf, String> {
+    if !is_video(path) && !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+        return Err("only videos and .png files can be deleted here".into());
     }
     let file = std::fs::canonicalize(path).map_err(|_| "the file is gone".to_string())?;
-    let dir = std::fs::canonicalize(clips_dir).map_err(|_| "the clips folder is missing".to_string())?;
-    if !file.is_file() || !file.starts_with(&dir) || file == dir {
-        return Err("only clips in Snag's clips folder can be deleted here".into());
+    let inside = file.is_file()
+        && folders.iter().filter_map(|d| std::fs::canonicalize(d).ok()).any(|d| file.parent() == Some(d.as_path()));
+    if !inside {
+        return Err("only clips in the clips folder or a folder added to the library can be deleted here".into());
     }
     Ok(plain_path(file))
 }
@@ -155,33 +168,50 @@ mod tests {
     use super::deletable;
 
     #[test]
-    fn only_clips_in_the_clips_folder_can_be_deleted() {
+    fn only_clips_in_the_library_folders_can_be_deleted() {
         let root = std::env::temp_dir().join(format!("snag-delete-guard-{}", std::process::id()));
         let clips = root.join("clips");
+        let added = root.join("added");
         let other = root.join("other");
-        std::fs::create_dir_all(&clips).unwrap();
-        std::fs::create_dir_all(&other).unwrap();
-        for f in [clips.join("a.mp4"), clips.join("b.PNG"), clips.join("c.txt"), other.join("d.mp4")] {
+        for d in [&clips, &added, &other, &clips.join("sub")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for f in [
+            clips.join("a.mp4"),
+            clips.join("b.PNG"),
+            clips.join("c.txt"),
+            clips.join("Medal clip.mkv"),
+            clips.join("sub").join("f.mp4"),
+            added.join("g.MOV"),
+            other.join("d.mp4"),
+        ] {
             std::fs::write(f, b"x").unwrap();
         }
         std::fs::create_dir_all(clips.join("folder.mp4")).unwrap();
+        let folders = [clips.as_path(), added.as_path()];
 
-        let ok = deletable(&clips.join("a.mp4"), &clips).unwrap();
+        let ok = deletable(&clips.join("a.mp4"), &folders).unwrap();
         assert!(!ok.to_string_lossy().starts_with(r"\\?\"), "plain path for the Recycle Bin: {}", ok.display());
         assert!(ok.ends_with("a.mp4") && ok.is_file());
         assert_eq!(super::plain_path(r"\\?\UNC\nas\share\c.mp4".into()), std::path::PathBuf::from(r"\\nas\share\c.mp4"));
-        assert!(deletable(&clips.join("b.PNG"), &clips).is_ok());
-        // Wrong type, outside the folder (also via ".."), missing, a folder.
-        assert!(deletable(&clips.join("c.txt"), &clips).is_err());
-        assert!(deletable(&other.join("d.mp4"), &clips).is_err());
-        assert!(deletable(&clips.join("..").join("other").join("d.mp4"), &clips).is_err());
-        assert!(deletable(&clips.join("gone.mp4"), &clips).is_err());
-        assert!(deletable(&clips.join("folder.mp4"), &clips).is_err());
+        assert!(deletable(&clips.join("b.PNG"), &folders).is_ok());
+        // Videos Snag didn't make, in the clips folder or an added folder.
+        assert!(deletable(&clips.join("Medal clip.mkv"), &folders).is_ok());
+        assert!(deletable(&added.join("g.MOV"), &folders).is_ok());
+        // Wrong type, outside the folders (also via ".."), in a subfolder
+        // (not listed), missing, a folder.
+        assert!(deletable(&clips.join("c.txt"), &folders).is_err());
+        assert!(deletable(&other.join("d.mp4"), &folders).is_err());
+        assert!(deletable(&clips.join("..").join("other").join("d.mp4"), &folders).is_err());
+        assert!(deletable(&clips.join("sub").join("f.mp4"), &folders).is_err());
+        assert!(deletable(&clips.join("gone.mp4"), &folders).is_err());
+        assert!(deletable(&clips.join("folder.mp4"), &folders).is_err());
+        assert!(deletable(&added.join("g.MOV"), &[clips.as_path()]).is_err(), "a folder no longer in the library");
         // A clips folder named like the start of another folder.
         let clips2 = root.join("clips2");
         std::fs::create_dir_all(&clips2).unwrap();
         std::fs::write(clips2.join("e.mp4"), b"x").unwrap();
-        assert!(deletable(&clips2.join("e.mp4"), &clips).is_err());
+        assert!(deletable(&clips2.join("e.mp4"), &folders).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }

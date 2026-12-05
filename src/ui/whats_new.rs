@@ -26,6 +26,15 @@ pub struct Notes {
 /// Newest first. The top entry must be the current version (tested).
 pub const HISTORY: &[Notes] = &[
     Notes {
+        version: "0.8.4",
+        new: &[
+            "Clips: rest the mouse on a clip to see a short silent preview of it, right on the card.",
+            "Clips: an \"App names\" switch shows the app each clip came from instead of the file name. Click a name to see the other one.",
+            "Clips: videos Snag didn't make, and clips in folders you added, can be deleted too (to the Recycle Bin).",
+        ],
+        fixed: &["The clip menu no longer repeats \"Open in the trimmer\" (click the clip or Trim)."],
+    },
+    Notes {
         version: "0.8.3",
         new: &["Editor: a bigger video. The sound sliders sit beside the pieces, and the save buttons share a row when there's room."],
         fixed: &[
