@@ -33,7 +33,7 @@
 
 **Record whole sessions.** Start and stop a recording with <kbd>Ctrl</kbd>+<kbd>F9</kbd>, or let Snag record everything from the moment it starts and keep only what you want.
 
-**Your sound, your way.** Game, Discord, Spotify and your microphone, mixed into every clip. Record the whole PC, or tick just the apps you want, each with its own volume (up to 200 % for a quiet mic), even when they play on different headsets or speakers. Your voice is kept on its own track, so you can lower or mute it afterwards.
+**Your sound, your way.** Game, Discord, Spotify and your microphone, mixed into every clip. Record the whole PC, or tick just the apps you want, each with its own volume (up to 200 % for a quiet mic), even when they play on different headsets or speakers. Your voice and each app are kept on their own tracks, so you can lower or mute any of them afterwards in the editor.
 
 **Light on your PC.** Uses your graphics card's video encoder (NVIDIA, AMD or Intel) and picks the best quality your hardware handles. While you play, Snag is just a tray icon.
 

@@ -71,6 +71,20 @@ struct Child {
     source: Box<dyn AudioSource>,
     stream: u32,
     gain: f32,
+    app: Option<Arc<super::AppId>>,
+    /// Only for its app track (see `AudioPacket::extra`).
+    extra: bool,
+}
+
+/// A source that should be captured (see `MixSource::wanted`).
+#[derive(Clone)]
+struct Want {
+    /// "dev:<id>", "mic:<id>", "pid:<pid>" (a ticked app) or "app:<pid>"
+    /// (an app's own track in "Whole PC audio").
+    key: String,
+    label: String,
+    gain: f32,
+    app: Option<Arc<super::AppId>>,
 }
 
 pub struct MixSource {
@@ -88,6 +102,12 @@ pub struct MixSource {
     structure: Option<AudioSettings>,
     /// Exe of each per-app source ("pid:123" -> "spotify.exe").
     app_of_key: HashMap<String, String>,
+    /// Device of each "app:" source (its volume applies).
+    device_of_key: HashMap<String, String>,
+    /// Apps whose own capture (for their track) failed: not retried.
+    failed_apps: std::collections::HashSet<u32>,
+    /// The apps seen so far, by exe path (their icon is saved once).
+    known_apps: HashMap<std::path::PathBuf, Arc<super::AppId>>,
 }
 
 /// `s` without its volumes (see `MixSource::structure`).
@@ -114,7 +134,22 @@ impl MixSource {
             scratch: Vec::new(),
             structure: None,
             app_of_key: HashMap::new(),
+            device_of_key: HashMap::new(),
+            failed_apps: Default::default(),
+            known_apps: HashMap::new(),
         }
+    }
+
+    /// Who an app is, for its track; its icon is saved for the editor the
+    /// first time it's seen.
+    fn app_id(&mut self, path: &std::path::Path) -> Arc<super::AppId> {
+        if let Some(app) = self.known_apps.get(path) {
+            return app.clone();
+        }
+        let app = Arc::new(super::AppId { exe: devices::exe_key(path), name: devices::app_display_name(path) });
+        super::icons::save(path, &app.name);
+        self.known_apps.insert(path.to_path_buf(), app.clone());
+        app
     }
 
     /// The volume for source `key` under the choices `s`.
@@ -123,6 +158,9 @@ impl MixSource {
             s.mic_volume
         } else if let Some(id) = key.strip_prefix("dev:") {
             if s.whole_pc { s.devices.iter().find(|d| d.id == id).map(|d| d.volume).unwrap_or(1.0) } else { 1.0 }
+        } else if key.starts_with("app:") {
+            let dev = self.device_of_key.get(key);
+            s.devices.iter().find(|d| Some(&d.id) == dev).map(|d| d.volume).unwrap_or(1.0)
         } else {
             let exe = self.app_of_key.get(key);
             s.apps.iter().find(|a| Some(&a.exe) == exe).map(|a| a.volume).unwrap_or(1.0)
@@ -139,8 +177,8 @@ impl MixSource {
         }
     }
 
-    /// What should be captured now: (key, label, gain) per source.
-    fn wanted(&mut self, s: &AudioSettings) -> (Vec<(String, String, f32)>, Option<String>) {
+    /// What should be captured now.
+    fn wanted(&mut self, s: &AudioSettings) -> (Vec<Want>, Option<String>) {
         let (mut out, note) = self.wanted_playback(s);
         if s.record_mic {
             let mics = devices::capture_devices().unwrap_or_default();
@@ -151,21 +189,27 @@ impl MixSource {
             };
             let name = mic.map(|m| m.name.clone()).unwrap_or_else(|| "Microphone".into());
             // "mic:" alone = follow the default microphone.
-            out.push((format!("mic:{}", s.mic_device), name, s.mic_volume));
+            out.push(Want { key: format!("mic:{}", s.mic_device), label: name, gain: s.mic_volume, app: None });
         }
         (out, note)
     }
 
-    fn wanted_playback(&mut self, s: &AudioSettings) -> (Vec<(String, String, f32)>, Option<String>) {
+    fn wanted_playback(&mut self, s: &AudioSettings) -> (Vec<Want>, Option<String>) {
         let mut out = Vec::new();
         let devices = devices::render_devices().unwrap_or_default();
         if s.whole_pc {
+            let mut included = Vec::new();
             for d in &devices {
                 let choice = s.devices.iter().find(|c| c.id == d.id);
                 if choice.is_some_and(|c| !c.include) {
                     continue;
                 }
-                out.push((format!("dev:{}", d.id), d.name.clone(), choice.map(|c| c.volume).unwrap_or(1.0)));
+                let gain = choice.map(|c| c.volume).unwrap_or(1.0);
+                included.push((d.id.clone(), gain));
+                out.push(Want { key: format!("dev:{}", d.id), label: d.name.clone(), gain, app: None });
+            }
+            if s.separate_tracks && self.per_app_ok != Some(false) {
+                out.extend(self.app_tracks_whole_pc(&included));
             }
             return (out, None);
         }
@@ -175,15 +219,16 @@ impl MixSource {
             return (out, Some("No apps are ticked, so no app sound is recorded.".into()));
         }
         // Sessions of ticked apps (playing or just open).
-        let mut pids: Vec<(u32, String, f32, String)> = Vec::new(); // pid, exe, gain, device
+        let mut pids: Vec<(u32, Arc<super::AppId>, f32, String)> = Vec::new(); // pid, app, gain, device
         for sess in devices::sessions() {
+            if pids.iter().any(|p| p.0 == sess.pid) {
+                continue;
+            }
             let Some(path) = crate::win::process_exe_path(sess.pid) else { continue };
             let key = devices::exe_key(&path);
             if let Some(&gain) = ticked.get(&key) {
                 self.app_of_key.insert(format!("pid:{}", sess.pid), key.clone());
-                if !pids.iter().any(|p| p.0 == sess.pid) {
-                    pids.push((sess.pid, devices::app_display_name(&path), gain, sess.device_id.clone()));
-                }
+                pids.push((sess.pid, self.app_id(&path), gain, sess.device_id.clone()));
             }
         }
         if self.per_app_ok != Some(false) {
@@ -191,11 +236,11 @@ impl MixSource {
             // included in that capture.
             let parents = devices::parent_pids();
             let roots: Vec<u32> = pids.iter().map(|p| p.0).collect();
-            for (pid, name, gain, _) in &pids {
+            for (pid, app, gain, _) in &pids {
                 if roots.iter().any(|r| r != pid && devices::is_descendant(*pid, *r, &parents)) {
                     continue;
                 }
-                out.push((format!("pid:{pid}"), name.clone(), *gain));
+                out.push(Want { key: format!("pid:{pid}"), label: app.name.clone(), gain: *gain, app: Some(app.clone()) });
             }
             return (out, None);
         }
@@ -205,12 +250,35 @@ impl MixSource {
             if !seen.contains(dev) {
                 seen.push(dev.clone());
                 let name = devices.iter().find(|d| &d.id == dev).map(|d| d.name.clone()).unwrap_or_default();
-                out.push((format!("dev:{dev}"), name, 1.0));
+                out.push(Want { key: format!("dev:{dev}"), label: name, gain: 1.0, app: None });
             }
         }
         let note = "Per-app capture needs Windows 10 version 2004 or newer, so Snag records the whole \
                     devices your ticked apps play on (other sounds on them are included).";
         (out, Some(note.into()))
+    }
+
+    /// "Whole PC audio" with separate tracks: every app with sound open on
+    /// an included device is also captured on its own, for its track (at
+    /// that device's volume, like in the PC sound).
+    fn app_tracks_whole_pc(&mut self, included: &[(String, f32)]) -> Vec<Want> {
+        let mut apps: Vec<(u32, Arc<super::AppId>, f32)> = Vec::new();
+        for sess in devices::sessions() {
+            let Some(&(_, gain)) = included.iter().find(|(id, _)| *id == sess.device_id) else { continue };
+            if apps.iter().any(|a| a.0 == sess.pid) || self.failed_apps.contains(&sess.pid) {
+                continue;
+            }
+            let Some(path) = crate::win::process_exe_path(sess.pid) else { continue };
+            self.device_of_key.insert(format!("app:{}", sess.pid), sess.device_id.clone());
+            apps.push((sess.pid, self.app_id(&path), gain));
+        }
+        // A process inside another captured one's tree is in that capture.
+        let parents = devices::parent_pids();
+        let roots: Vec<u32> = apps.iter().map(|a| a.0).collect();
+        apps.into_iter()
+            .filter(|(pid, _, _)| !roots.iter().any(|r| r != pid && devices::is_descendant(*pid, *r, &parents)))
+            .map(|(pid, app, gain)| Want { key: format!("app:{pid}"), label: app.name.clone(), gain, app: Some(app) })
+            .collect()
     }
 
     fn refresh(&mut self) {
@@ -221,17 +289,30 @@ impl MixSource {
         let (mut wanted, mut note) = self.wanted(&s);
 
         // Drop sources no longer wanted (or whose app quit).
-        self.children.retain(|c| wanted.iter().any(|w| w.0 == c.key));
-        for (key, label, gain) in wanted.clone() {
+        self.children.retain(|c| wanted.iter().any(|w| w.key == c.key));
+        for Want { key, label, gain, app } in wanted.clone() {
             if let Some(c) = self.children.iter_mut().find(|c| c.key == key) {
                 c.gain = gain;
                 c.label = label;
                 continue;
             }
+            let extra = key.starts_with("app:");
             let source: Option<Box<dyn AudioSource>> = if let Some(id) = key.strip_prefix("dev:") {
                 Some(Box::new(LoopbackSource::for_device(id)))
             } else if let Some(id) = key.strip_prefix("mic:") {
                 Some(Box::new(LoopbackSource::microphone(Some(id).filter(|i| !i.is_empty()))))
+            } else if let Some(pid) = key.strip_prefix("app:").and_then(|p| p.parse::<u32>().ok()) {
+                match ProcessLoopbackSource::new(pid) {
+                    Ok(s) => {
+                        log::info!("PC audio: {label} (process {pid}) also on its own, for its track");
+                        Some(Box::new(s))
+                    }
+                    Err(e) => {
+                        log::info!("PC audio: no own track for {label}: {e:#}");
+                        self.failed_apps.insert(pid);
+                        None
+                    }
+                }
             } else if let Some(pid) = key.strip_prefix("pid:").and_then(|p| p.parse().ok()) {
                 match ProcessLoopbackSource::new(pid) {
                     Ok(s) => {
@@ -257,15 +338,15 @@ impl MixSource {
                 None
             };
             if let Some(source) = source {
-                self.children.push(Child { key, label, source, stream: self.next_stream, gain });
+                self.children.push(Child { key, label, source, stream: self.next_stream, gain, app, extra });
                 self.next_stream += 1;
             }
         }
         self.publish(note);
     }
 
-    fn apply_fallback(&mut self, wanted: Vec<(String, String, f32)>, note: Option<String>) {
-        for (key, label, gain) in wanted {
+    fn apply_fallback(&mut self, wanted: Vec<Want>, note: Option<String>) {
+        for Want { key, label, gain, .. } in wanted {
             let source = if let Some(id) = key.strip_prefix("dev:") {
                 LoopbackSource::for_device(id)
             } else if let Some(id) = key.strip_prefix("mic:") {
@@ -275,7 +356,7 @@ impl MixSource {
             };
             {
                 let source = Box::new(source);
-                self.children.push(Child { key, label, source, stream: self.next_stream, gain });
+                self.children.push(Child { key, label, source, stream: self.next_stream, gain, app: None, extra: false });
                 self.next_stream += 1;
             }
         }
@@ -283,7 +364,9 @@ impl MixSource {
     }
 
     fn publish(&self, note: Option<String>) {
-        let sources = self.children.iter().map(|c| c.label.clone()).collect::<Vec<_>>();
+        // Apps captured only for their own track aren't listed: the devices
+        // already have their sound.
+        let sources = self.children.iter().filter(|c| !c.extra).map(|c| c.label.clone()).collect::<Vec<_>>();
         if let Ok(mut g) = CAPTURE_STATE.lock() {
             if g.sources != sources {
                 log::info!("PC audio sources: {}", if sources.is_empty() { "none".into() } else { sources.join(", ") });
@@ -322,6 +405,8 @@ impl AudioSource for MixSource {
                 }
                 p.stream = c.stream;
                 p.mic = c.key.starts_with("mic:");
+                p.app = c.app.clone();
+                p.extra = c.extra;
                 out.push(p);
             }
         }
@@ -411,22 +496,88 @@ impl MixBuffer {
     }
 }
 
-/// The sound being recorded, on the recording's timeline: one mix of
-/// everything or, with separate tracks, that mix, the PC's sound alone and
-/// the microphone alone (`audio::TRACK_NAMES`).
-pub struct TrackMixer {
-    all: MixBuffer,
-    /// PC sound, microphone.
-    parts: Option<[MixBuffer; 2]>,
-    scratch: [Vec<f32>; 3],
+/// Which app used an app track when (stream seconds), so saved clips can
+/// name their tracks and leave out the unused ones.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppTrackUse {
+    /// 0..`APP_TRACKS` (the last is `OTHER_APPS`).
+    pub track: usize,
+    pub name: String,
+    pub exe: String,
+    pub from: f64,
+    pub to: f64,
 }
 
+/// Shared between the recorder's audio thread and whoever saves clips.
+pub type AppTrackLog = Arc<Mutex<Vec<AppTrackUse>>>;
+
+/// The app tracks used between stream seconds `from` and `to`, in track
+/// order, with the name each gets in a clip ("Spotify"; several apps that
+/// took turns on one track over a long recording: "Spotify / Brave").
+pub fn app_tracks_in(log: &[AppTrackUse], from: f64, to: f64) -> Vec<(usize, String)> {
+    // A second of slack each way: a track that turns out silent costs a
+    // few bytes, a missing one loses that app's sound.
+    let (from, to) = (from - 1.0, to + 1.0);
+    let mut out: Vec<(usize, String)> = Vec::new();
+    for track in 0..super::APP_TRACKS {
+        let mut names: Vec<&str> = Vec::new();
+        for u in log.iter().filter(|u| u.track == track && u.from <= to && u.to >= from) {
+            if !names.contains(&u.name.as_str()) {
+                names.push(&u.name);
+            }
+        }
+        if names.is_empty() {
+            continue;
+        }
+        let name = if track == super::APP_TRACKS - 1 { super::OTHER_APPS.to_string() } else { names.join(" / ") };
+        out.push((track, name));
+    }
+    out
+}
+
+/// An app track's current app.
+struct Slot {
+    app: Arc<super::AppId>,
+    /// Timeline frame where its sound last played.
+    last: i64,
+}
+
+/// The sound being recorded, on the recording's timeline: one mix of
+/// everything or, with separate tracks, that mix, the PC's sound alone, the
+/// microphone alone (`audio::TRACK_NAMES`) and one track per app
+/// (`audio::APP_TRACKS`).
+///
+/// An app gets a track the first time it plays sound, and keeps it. A
+/// track goes to another app only after its app has been silent for longer
+/// than the buffer, so a clip never mixes two apps on one track. When every
+/// track is taken, more apps share the last one ("Other apps").
+pub struct TrackMixer {
+    all: MixBuffer,
+    /// With separate tracks: PC sound, microphone, then the app tracks.
+    parts: Vec<MixBuffer>,
+    scratch: Vec<Vec<f32>>,
+    /// The apps on the named app tracks (all but the last).
+    slots: Vec<Option<Slot>>,
+    /// Frames of silence after which an app track may change hands.
+    reuse_after: i64,
+    log: AppTrackLog,
+}
+
+/// Quieter than this counts as silence (the lowest 16-bit step).
+const SILENT: f32 = 1.0 / 32768.0;
+
 impl TrackMixer {
-    pub fn new(base: i64, separate: bool) -> TrackMixer {
+    /// `reuse_after`: seconds an app track stays with a silent app (the
+    /// buffer's length, plus a little).
+    pub fn new(base: i64, separate: bool, reuse_after: f64, log: AppTrackLog) -> TrackMixer {
+        let parts = if separate { super::track_count(true) - 1 } else { 0 };
         TrackMixer {
             all: MixBuffer::new(base),
-            parts: separate.then(|| [MixBuffer::new(base), MixBuffer::new(base)]),
-            scratch: Default::default(),
+            parts: (0..parts).map(|_| MixBuffer::new(base)).collect(),
+            scratch: vec![Vec::new(); parts + 1],
+            slots: (0..super::APP_TRACKS - 1).map(|_| None).collect(),
+            reuse_after: (reuse_after * super::SAMPLE_RATE as f64) as i64,
+            log,
         }
     }
 
@@ -437,24 +588,77 @@ impl TrackMixer {
     /// Adds a packet whose first frame belongs at timeline frame `pos`.
     /// Returns how many frames arrived too late to be used.
     pub fn add(&mut self, p: &AudioPacket, pos: i64) -> i64 {
-        if let Some(parts) = &mut self.parts {
-            parts[p.mic as usize].add(p.stream, pos, &p.samples);
+        let late = if p.extra { 0 } else { self.all.add(p.stream, pos, &p.samples) };
+        if self.parts.is_empty() {
+            return late;
         }
-        self.all.add(p.stream, pos, &p.samples)
+        if !p.extra {
+            self.parts[p.mic as usize].add(p.stream, pos, &p.samples);
+        }
+        if let Some(app) = &p.app {
+            let loud = p.samples.iter().any(|v| v.abs() > SILENT);
+            let end = pos + (p.samples.len() / CHANNELS) as i64;
+            if let Some(track) = self.track_for(app, pos, end, loud) {
+                self.parts[2 + track].add(p.stream, pos, &p.samples);
+            }
+        }
+        late
+    }
+
+    /// The app track for `app`'s sound from `pos` to `end` (None: it has no
+    /// track and this is silence).
+    fn track_for(&mut self, app: &Arc<super::AppId>, pos: i64, end: i64, loud: bool) -> Option<usize> {
+        let held = self.slots.iter().position(|s| s.as_ref().is_some_and(|s| s.app.exe == app.exe));
+        let track = match held {
+            Some(i) => i,
+            None if !loud => return None,
+            None => {
+                let reuse = self.reuse_after;
+                match self.slots.iter().position(|s| s.as_ref().is_none_or(|s| pos - s.last > reuse)) {
+                    Some(i) => {
+                        log::info!("PC audio: {} has its own track ({})", app.name, i + 1);
+                        self.slots[i] = Some(Slot { app: app.clone(), last: end });
+                        i
+                    }
+                    None => self.slots.len(), // "Other apps"
+                }
+            }
+        };
+        if loud {
+            if let Some(Some(s)) = self.slots.get_mut(track) {
+                s.last = end;
+            }
+            self.note_use(track, app, pos, end);
+        }
+        Some(track)
+    }
+
+    fn note_use(&self, track: usize, app: &super::AppId, pos: i64, end: i64) {
+        let rate = super::SAMPLE_RATE as f64;
+        let (from, to) = (pos as f64 / rate, end as f64 / rate);
+        let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        let gap = self.reuse_after as f64 / rate;
+        match log.iter_mut().rev().find(|u| u.track == track && u.exe == app.exe) {
+            Some(u) if from - u.to <= gap => u.to = u.to.max(to),
+            _ => log.push(AppTrackUse { track, name: app.name.clone(), exe: app.exe.clone(), from, to }),
+        }
     }
 
     /// Hands out every frame before `target`, the tracks side by side
-    /// (stereo, or six channels: each track's left and right).
+    /// (stereo, or two channels per track: each track's left and right).
     pub fn take_until(&mut self, target: i64, out: &mut Vec<f32>) {
-        let Some([pc, mic]) = &mut self.parts else { return self.all.take_until(target, out) };
-        let [a, b, c] = &mut self.scratch;
-        self.all.take_until(target, a);
-        pc.take_until(target, b);
-        mic.take_until(target, c);
+        if self.parts.is_empty() {
+            return self.all.take_until(target, out);
+        }
+        let (first, rest) = self.scratch.split_first_mut().expect("scratch for every track");
+        self.all.take_until(target, first);
+        for (part, buf) in self.parts.iter_mut().zip(rest.iter_mut()) {
+            part.take_until(target, buf);
+        }
         out.clear();
-        out.reserve(a.len() * 3);
-        for i in (0..a.len()).step_by(CHANNELS) {
-            for track in [&*a, &*b, &*c] {
+        out.reserve(first.len() * self.scratch.len());
+        for i in (0..self.scratch[0].len()).step_by(CHANNELS) {
+            for track in &self.scratch {
                 out.extend_from_slice(&track[i..i + CHANNELS]);
             }
         }
@@ -464,26 +668,99 @@ impl TrackMixer {
 #[cfg(test)]
 mod tests {
 
+    fn mixer(separate: bool) -> TrackMixer {
+        TrackMixer::new(0, separate, 1.0, AppTrackLog::default())
+    }
+
+    /// Track `t` (0 = all, 1 = PC, 2 = mic, 3.. = apps) of frame `f`, left.
+    fn at(out: &[f32], f: usize, t: usize) -> f32 {
+        out[f * crate::audio::track_count(true) * CHANNELS + t * CHANNELS]
+    }
+
     #[test]
     fn separate_tracks_hold_the_mix_the_pc_and_the_mic() {
-        let packet = |mic: bool, v: f32| AudioPacket { qpc_100ns: 0, samples: tone(10, v), stream: mic as u32, mic };
+        let packet = |mic: bool, v: f32| AudioPacket { stream: mic as u32, mic, ..AudioPacket::new(0, tone(10, v)) };
         let mut out = Vec::new();
-        let mut t = TrackMixer::new(0, true);
+        let mut t = mixer(true);
         t.add(&packet(false, 0.25), 0);
         t.add(&packet(true, 0.5), 5);
         t.take_until(15, &mut out);
-        assert_eq!(out.len(), 15 * 6);
+        let width = crate::audio::track_count(true) * CHANNELS;
+        assert_eq!(out.len(), 15 * width);
         assert_eq!(out[..6], [0.25, 0.25, 0.25, 0.25, 0.0, 0.0], "only the PC");
-        assert_eq!(out[5 * 6..6 * 6], [0.75, 0.75, 0.25, 0.25, 0.5, 0.5], "both");
-        assert_eq!(out[12 * 6..13 * 6], [0.5, 0.5, 0.0, 0.0, 0.5, 0.5], "only the microphone");
+        assert_eq!(out[5 * width..5 * width + 6], [0.75, 0.75, 0.25, 0.25, 0.5, 0.5], "both");
+        assert_eq!(out[12 * width..12 * width + 6], [0.5, 0.5, 0.0, 0.0, 0.5, 0.5], "only the microphone");
+        assert!(out.chunks(width).all(|f| f[6..].iter().all(|v| *v == 0.0)), "no app: app tracks silent");
         assert_eq!(t.base(), 15);
         // Off: one stereo mix, as before.
-        let mut t = TrackMixer::new(0, false);
+        let mut t = mixer(false);
         t.add(&packet(false, 0.25), 0);
         t.add(&packet(true, 0.5), 5);
         t.take_until(15, &mut out);
         assert_eq!(out.len(), 15 * 2);
         assert_eq!(out[5 * 2], 0.75);
+    }
+
+    fn app(exe: &str) -> Arc<crate::audio::AppId> {
+        Arc::new(crate::audio::AppId { exe: exe.into(), name: exe.trim_end_matches(".exe").into() })
+    }
+
+    #[test]
+    fn each_app_gets_a_track_when_it_plays() {
+        let rate = crate::audio::SAMPLE_RATE as i64;
+        let (game, chat) = (app("game.exe"), app("chat.exe"));
+        let packet = |a: &Arc<crate::audio::AppId>, stream: u32, v: f32, extra: bool| AudioPacket {
+            stream,
+            app: Some(a.clone()),
+            extra,
+            ..AudioPacket::new(0, tone(10, v))
+        };
+        let log = AppTrackLog::default();
+        let mut t = TrackMixer::new(0, true, 1.0, log.clone());
+        let mut out = Vec::new();
+        // Silence opens no track; sound does, in the order apps play.
+        t.add(&packet(&chat, 2, 0.0, false), 0);
+        t.add(&packet(&game, 1, 0.25, false), 0);
+        t.add(&packet(&chat, 2, 0.5, false), 10);
+        t.take_until(20, &mut out);
+        assert_eq!((at(&out, 5, 0), at(&out, 5, 1), at(&out, 5, 3), at(&out, 5, 4)), (0.25, 0.25, 0.25, 0.0));
+        assert_eq!((at(&out, 15, 0), at(&out, 15, 3), at(&out, 15, 4)), (0.5, 0.0, 0.5));
+        // "Whole PC audio": an app's own capture goes only to its track
+        // (the device capture already has it in the PC sound).
+        t.add(&packet(&game, 3, 0.125, true), 20);
+        t.take_until(30, &mut out);
+        assert_eq!((at(&out, 5, 0), at(&out, 5, 1), at(&out, 5, 3)), (0.0, 0.0, 0.125));
+        let uses = log.lock().unwrap().clone();
+        assert_eq!(uses.iter().map(|u| (u.track, u.name.as_str())).collect::<Vec<_>>(), [(0, "game"), (1, "chat")]);
+        assert_eq!(app_tracks_in(&uses, 0.0, 1.0), [(0, "game".to_string()), (1, "chat".to_string())]);
+
+        // Five more apps: four take the free named tracks, the last two
+        // share "Other apps".
+        for (i, name) in ["a.exe", "b.exe", "c.exe", "d.exe", "e.exe"].iter().enumerate() {
+            t.add(&packet(&app(name), 10 + i as u32, 0.1, false), 30);
+        }
+        let tracks = app_tracks_in(&log.lock().unwrap(), 0.0, 1.0);
+        assert_eq!(tracks.len(), crate::audio::APP_TRACKS);
+        assert_eq!(tracks.last().unwrap(), &(crate::audio::APP_TRACKS - 1, crate::audio::OTHER_APPS.to_string()));
+
+        // A track changes hands only after its app was silent longer than
+        // the buffer (1 s here): "game" stops (and "d" and "e", on "Other
+        // apps"); 2 s later "new" takes its track. A clip of the last second
+        // names it "new"; one spanning both, "game / new" (a long recording).
+        let new = app("new.exe");
+        for k in 1..=4 {
+            for (s, a) in [(20u32, &chat), (21, &app("a.exe")), (22, &app("b.exe")), (23, &app("c.exe"))] {
+                t.add(&packet(a, s, 0.1, false), k * rate / 2);
+                // Still silent longer than the buffer: no track changes hands.
+                assert_eq!(t.slots.iter().flatten().filter(|s| s.app.exe == "game.exe").count(), 1);
+            }
+        }
+        t.add(&packet(&new, 30, 0.3, false), 2 * rate + 100);
+        let uses = log.lock().unwrap().clone();
+        assert_eq!(uses.iter().filter(|u| u.exe == "new.exe").map(|u| u.track).collect::<Vec<_>>(), [0]);
+        assert_eq!(app_tracks_in(&uses, 2.0, 2.5)[0], (0, "new".to_string()));
+        assert_eq!(app_tracks_in(&uses, 0.0, 2.5)[0], (0, "game / new".to_string()));
+        assert!(app_tracks_in(&uses, 30.0, 40.0).is_empty(), "nothing played then");
     }
 
     #[test]

@@ -188,7 +188,7 @@ impl LoopbackSource {
                     std::slice::from_raw_parts(data as *const f32, n).to_vec()
                 };
                 c.capture.ReleaseBuffer(frames)?;
-                out.push(AudioPacket { qpc_100ns: qpc, samples, stream: 0, mic: false });
+                out.push(AudioPacket::new(qpc, samples));
             }
         }
     }

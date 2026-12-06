@@ -184,39 +184,9 @@ pub fn is_descendant(pid: u32, ancestor: u32, parents: &HashMap<u32, u32>) -> bo
 /// A readable app name: the exe's "File description" ("Google Chrome",
 /// "Spotify"), or the file name without `.exe`.
 pub fn app_display_name(exe_path: &Path) -> String {
-    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
-    let stem = exe_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let wide = crate::win::to_wide(&exe_path.to_string_lossy());
-    // SAFETY: version-info buffer sized by the first call; the strings we
-    // read point into it.
-    unsafe {
-        let size = GetFileVersionInfoSizeW(windows::core::PCWSTR(wide.as_ptr()), None);
-        if size == 0 {
-            return stem;
-        }
-        let mut data = vec![0u8; size as usize];
-        if GetFileVersionInfoW(windows::core::PCWSTR(wide.as_ptr()), None, size, data.as_mut_ptr() as *mut _).is_err() {
-            return stem;
-        }
-        // The first language/codepage pair of the translation table.
-        let mut ptr = std::ptr::null_mut();
-        let mut len = 0u32;
-        let key = crate::win::to_wide("\\VarFileInfo\\Translation");
-        if !VerQueryValueW(data.as_ptr() as *const _, windows::core::PCWSTR(key.as_ptr()), &mut ptr, &mut len).as_bool()
-            || len < 4
-        {
-            return stem;
-        }
-        let pair = std::slice::from_raw_parts(ptr as *const u16, 2);
-        let key = crate::win::to_wide(&format!("\\StringFileInfo\\{:04x}{:04x}\\FileDescription", pair[0], pair[1]));
-        if !VerQueryValueW(data.as_ptr() as *const _, windows::core::PCWSTR(key.as_ptr()), &mut ptr, &mut len).as_bool()
-            || len == 0
-        {
-            return stem;
-        }
-        let s = std::slice::from_raw_parts(ptr as *const u16, len as usize);
-        let name = String::from_utf16_lossy(s).trim_matches(char::from(0)).trim().to_string();
-        if name.is_empty() || name.len() > 48 { stem } else { name }
+    match crate::win::file_description(exe_path) {
+        Some(name) if name.len() <= 48 => name,
+        _ => exe_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
     }
 }
 
@@ -247,6 +217,7 @@ pub fn exe_key(exe_path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn process_tree() {
@@ -262,5 +233,23 @@ mod tests {
         assert!(looks_like_game(Path::new(r"D:\SteamLibrary\steamapps\common\Game\game.exe")));
         assert!(!looks_like_game(Path::new(r"C:\Users\x\AppData\Roaming\Spotify\Spotify.exe")));
         assert_eq!(exe_key(Path::new(r"C:\a\Discord.exe")), "discord.exe");
+    }
+
+    #[test]
+    fn app_names_are_clean() {
+        let windir = PathBuf::from(std::env::var("WINDIR").unwrap_or("C:\\Windows".into()));
+        let mut exes = vec![windir.join("explorer.exe"), windir.join("notepad.exe"), windir.join("System32").join("cmd.exe")];
+        // Spotify's version info used to read as "Spotify8\0\0FileV".
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            exes.push(PathBuf::from(appdata).join("Spotify").join("Spotify.exe"));
+        }
+        for exe in exes.iter().filter(|e| e.exists()) {
+            let name = app_display_name(exe);
+            assert!(!name.is_empty() && name.chars().all(|c| !c.is_control()), "{}: {name:?}", exe.display());
+            if exe.ends_with("Spotify.exe") {
+                assert_eq!(name, "Spotify");
+            }
+        }
+        assert_eq!(app_display_name(Path::new(r"C:\nowhere\Some Game.exe")), "Some Game");
     }
 }

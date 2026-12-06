@@ -245,11 +245,21 @@ fn streaming_wav_header(channels: u16) -> Vec<u8> {
     h
 }
 
-/// Names the three audio tracks (see `audio::TRACK_NAMES`) and makes the
-/// first, the mix of everything, the one players play.
-pub fn track_args() -> Vec<String> {
+/// The names the buffer's sound tracks start with (see `audio::TRACK_NAMES`
+/// and `APP_TRACKS`; saved clips name the app tracks after their apps).
+pub fn buffer_track_names(separate: bool) -> Vec<String> {
+    if !separate {
+        return vec![crate::audio::TRACK_NAMES[0].to_string()];
+    }
+    let apps = (1..crate::audio::APP_TRACKS).map(|i| format!("App {i}")).chain([crate::audio::OTHER_APPS.to_string()]);
+    crate::audio::TRACK_NAMES.iter().map(|s| s.to_string()).chain(apps).collect()
+}
+
+/// Names the audio tracks and makes the first, the mix of everything, the
+/// one players play.
+pub fn track_args<S: AsRef<str>>(names: &[S]) -> Vec<String> {
     let mut a = Vec::new();
-    for (i, name) in crate::audio::TRACK_NAMES.iter().enumerate() {
+    for (i, name) in names.iter().map(AsRef::as_ref).enumerate() {
         a.extend([format!("-metadata:s:a:{i}"), format!("handler_name={name}")]);
         a.extend([format!("-metadata:s:a:{i}"), format!("title={name}")]);
         a.extend([format!("-disposition:a:{i}"), if i == 0 { "default".into() } else { "0".into() }]);
@@ -311,7 +321,7 @@ impl FfmpegHlsEncoder {
         let prime_audio = (PRIME_FRAMES as u64 * crate::audio::SAMPLE_RATE as u64 / cfg.fps.max(1) as u64) as usize;
         // All tracks come through the one pipe, side by side as channels
         // (one input to keep in step with the video, however many tracks).
-        let tracks = if cfg.separate_audio { crate::audio::TRACK_NAMES.len() } else { 1 };
+        let tracks = crate::audio::track_count(cfg.separate_audio);
         let channels = tracks * crate::audio::CHANNELS;
 
         let ffmpeg = crate::paths::ffmpeg_exe();
@@ -365,7 +375,7 @@ impl FfmpegHlsEncoder {
             }
             cmd.args(["-c:a", "aac", "-b:a", &format!("{}k", cfg.audio_bitrate_kbps.max(64))]);
             if tracks > 1 {
-                cmd.args(track_args());
+                cmd.args(track_args(&buffer_track_names(true)));
             }
         }
         cmd.args(["-f", "hls", "-hls_time", &cfg.segment_seconds.to_string()])

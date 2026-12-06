@@ -369,8 +369,8 @@ impl SoundTab {
                 });
             });
             ui.add_enabled_ui(a.record_pc_audio, |ui| {
-                ui.checkbox(&mut a.separate_tracks, "Keep the microphone on a separate track").on_hover_text(
-                    "The editor can then turn your voice down or leave it out of a clip you already saved. Clips get about 1 MB bigger per 30 s. Changing this restarts the replay buffer.",
+                ui.checkbox(&mut a.separate_tracks, "Keep your voice and each app on separate tracks").on_hover_text(
+                    "The editor can then turn your voice or an app (Discord, Spotify, the game...) down, or leave it out, in a clip you already saved. Clips get about 1 MB bigger per 30 s, plus about 0.6 MB for each app that played sound. Uses a little more CPU. Changing this restarts the replay buffer.",
                 );
             });
             if shared.connected && status.recording && status.audio {

@@ -45,6 +45,9 @@ pub struct Recording {
     thread: Option<JoinHandle<Result<()>>>,
     pub temp: PathBuf,
     pub started: Instant,
+    session: Arc<Session>,
+    /// Stream second the recording starts at (its first segment's start).
+    from: f64,
 }
 
 impl Recording {
@@ -60,15 +63,15 @@ impl Recording {
             complete_bytes: AtomicU64::new(0),
             seconds_millis: AtomicU64::new(0),
         });
-        let (sh, path) = (shared.clone(), temp.clone());
+        let (sh, path, s) = (shared.clone(), temp.clone(), session.clone());
         // The segment being written right now is the first one recorded.
         let seg_len = session.segment_seconds.max(1) as f64;
         let first = (stream_start.elapsed().as_secs_f64() / seg_len).floor() as u64;
         let thread = std::thread::Builder::new()
             .name("recording".into())
-            .spawn(move || append_main(&session, &path, first, &sh))?;
+            .spawn(move || append_main(&s, &path, first, &sh))?;
         log::info!("recording started: {}", temp.display());
-        Ok(Recording { shared, thread: Some(thread), temp, started: Instant::now() })
+        Ok(Recording { shared, thread: Some(thread), temp, started: Instant::now(), session, from: first as f64 * seg_len })
     }
 
     /// Seconds of video in the file so far.
@@ -89,12 +92,13 @@ impl Recording {
     /// recording keeps going. Blocks for the remux (call off the UI path).
     pub fn snapshot_job(&self, out_dir: &Path, app: Option<String>) -> impl FnOnce() -> Result<ClipResult> + Send + 'static {
         let (temp, bytes, seconds, out) = (self.temp.clone(), self.bytes(), self.seconds(), out_dir.to_path_buf());
+        let (streams, _) = super::clip::stream_args(&self.session, self.from, self.from + seconds);
         move || {
             let started = Instant::now();
             if bytes == 0 {
                 bail!("nothing recorded yet");
             }
-            let final_path = remux_to(&format!("subfile,,start,0,end,{bytes},,:{}", temp.display()), &out, app.as_deref())?;
+            let final_path = remux_to(&format!("subfile,,start,0,end,{bytes},,:{}", temp.display()), &out, app.as_deref(), &streams)?;
             Ok(result(final_path, seconds, started))
         }
     }
@@ -106,6 +110,7 @@ impl Recording {
         self.shared.stop.store(true, Ordering::Relaxed);
         let thread = self.thread.take();
         let (temp, shared, out) = (self.temp.clone(), self.shared.clone(), out_dir.to_path_buf());
+        let (session, from) = (self.session.clone(), self.from);
         move || {
             let started = Instant::now();
             if let Some(t) = thread {
@@ -120,7 +125,9 @@ impl Recording {
                 let _ = std::fs::remove_file(&temp);
                 bail!("recording discarded");
             }
-            let final_path = remux_to(&temp.display().to_string(), &out, app.as_deref())?;
+            // The app tracks are named once the last segment is in.
+            let (streams, _) = super::clip::stream_args(&session, from, from + seconds);
+            let final_path = remux_to(&temp.display().to_string(), &out, app.as_deref(), &streams)?;
             let _ = std::fs::remove_file(&temp);
             Ok(result(final_path, seconds, started))
         }
@@ -198,14 +205,15 @@ fn append_main(session: &Session, path: &Path, first: u64, shared: &Shared) -> R
 }
 
 /// Remuxes `input` (a path or ffmpeg URL) into `out_dir/Recording_<time>.mp4`.
-fn remux_to(input: &str, out_dir: &Path, app: Option<&str>) -> Result<PathBuf> {
+fn remux_to(input: &str, out_dir: &Path, app: Option<&str>, streams: &[String]) -> Result<PathBuf> {
     std::fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
     let final_path = crate::win::unique_path(out_dir, &format!("Recording_{}", crate::win::file_timestamp()), "mp4");
     let part = final_path.with_extension("mp4.part");
     let out = std::process::Command::new(crate::paths::ffmpeg_exe())
         .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", input])
-        .args(["-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero"])
+        .args(streams)
+        .args(["-c", "copy", "-avoid_negative_ts", "make_zero"])
         .args(super::clip::tag_args(app))
         .args(["-movflags", "+faststart", "-f", "mp4"])
         .arg(&part)
@@ -228,7 +236,7 @@ pub fn recover_leftovers(out_dir: &Path) -> Vec<PathBuf> {
     for e in entries.flatten() {
         let p = e.path();
         if p.extension().is_some_and(|x| x == "mp4") {
-            match remux_to(&p.display().to_string(), out_dir, None) {
+            match remux_to(&p.display().to_string(), out_dir, None, &["-map".into(), "0".into()]) {
                 Ok(f) => {
                     log::info!("recovered recording {} -> {}", p.display(), f.display());
                     let _ = std::fs::remove_file(&p);

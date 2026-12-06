@@ -145,7 +145,7 @@ cargo test                                                         # unit tests 
 cargo test --release --test reliability -- --ignored --nocapture   # 50-clip tests (~2 min)
 cargo test --release --test trimmer -- --ignored --nocapture --test-threads=1 # trim exactness, preview sound, joins, separate tracks, HEVC, timeline pictures (~90 s)
 cargo test --release --test recording -- --ignored --nocapture     # long recordings: snapshot + stop (~15 s)
-cargo test --release --test audio_capture -- --ignored --nocapture # apps on two devices, mic (plays quiet tones)
+cargo test --release --test audio_capture -- --ignored --nocapture # apps on two devices, mic, app tracks (plays quiet tones; saves app icons in the real %LOCALAPPDATA%\Snag\icons)
 cargo test --release --test window_capture -- --ignored --nocapture # "only this app": covered, minimized, resized (stretched), closed, reopened (~20 s)
 cargo test --release --test window_gone -- --ignored --nocapture --test-threads=1 # the app's window hidden, hung, busy but drawing, destroyed, process killed/exited, leftovers (~2 min)
 cargo test --release --test usage -- --ignored --nocapture --exact record_monitor # 1080p60 for a minute; measure CPU/GPU/memory from outside
@@ -224,13 +224,35 @@ The core and UI talk over the UI's stdin/stdout, one JSON message per line
   track stays continuous. Audio is delayed by the video's one-frame capture
   latency so sound lines up with the picture.
 * **Separate tracks** (`settings.audio.separate_tracks`, on by default):
-  the mixer keeps the microphone and everything else apart (`TrackMixer`)
-  and sends one 6-channel stream; ffmpeg splits it into three AAC tracks:
+  the mixer keeps the microphone, the PC and each app apart (`TrackMixer`)
+  and sends one 18-channel stream; ffmpeg splits it into nine AAC tracks:
   the mix ("All sound", first and default, so any player plays it), "PC
-  sound" and "Microphone". One pipe and one input, because ffmpeg
-  synchronizes inputs with each other (see "Audio goes in" below). The
-  editor recognizes such clips by the tracks' handler names
-  (`audio::TRACK_NAMES`). Changing a volume there saves **one** remixed
+  sound", "Microphone" and six app tracks. One pipe and one input, because
+  ffmpeg synchronizes inputs with each other (see "Audio goes in" below).
+  **App tracks** (0.8.5): an app gets a track the first time it makes a
+  sound (`audio::APP_TRACKS` = 6: five apps, the sixth "Other apps" for
+  any more); a track goes to another app only after its app has been
+  silent longer than the replay buffer, so a saved clip never mixes two
+  apps on one track. App sound only ever comes from per-app captures
+  (process loopback): subtracting an app from the device's sound doesn't
+  work, because the two captures' timing differs by ~16 ms and changes
+  per session. With "Whole PC", each app playing on an included device is
+  captured a second time just for its own track (`extra` packets: never
+  added to All/PC). The buffer logs which app held which track when
+  (`Session.app_tracks`); saving a clip (`clip::stream_args`) maps only the
+  tracks used in that span and names them after the app (`title` +
+  `handler_name`: the app's display name, never its path). Silent tracks
+  cost ~0.2 % of a core each; measured with the real pipeline, ffmpeg went
+  from ~12 % to ~16 % of one core and +15 MB with all nine tracks. When the
+  recorder first hears an app it saves the app's icon (`audio/icons.rs`,
+  48 px PNG in `%LOCALAPPDATA%\Snag\icons`, named by a hash of the app's
+  name); the editor draws the name's first letter when there's none.
+  The editor recognizes such clips by the tracks' handler names
+  (`audio::TRACK_NAMES` first, then app names; 0.8.0-0.8.4 clips have only
+  the first three). "Clip audio" scales everything; "Advanced sound
+  options" has a slider per app plus "Your voice" (`trimmer::Mix`): once an
+  app's volume changes, the sound is rebuilt from the app tracks and the
+  voice instead of "PC sound". Changing a volume saves **one** remixed
   track: a muted voice isn't hidden in the file, it's gone from it.
 * **HEVC** (`settings.video.hevc`, off by default): the same encoder with
   its HEVC variant at 75 % of the H.264 bitrate (`encode::video_kbps`),
@@ -313,11 +335,11 @@ ffmpeg details that matter (all measured; see comments in `src/encode/ffmpeg.rs`
 | `capture/` | monitors, D3D11 device, WGC session (monitor or one window), GPU NV12 converter, screenshots, app window list (`window.rs`) | 1 capture |
 | `encode/` | `VideoEncoder` trait, ffmpeg sidecar, encoder detection | 1 capture |
 | `buffer/` | pacer + recorder + audio thread, frame sources, HLS playlist, clip saving | 2 buffer + clips |
-| `audio/` | WASAPI loopback capture, mixing (volumes up to 200 %: boosted sources get a soft limiter, `mixer::boost`; microphone and PC sound kept apart for separate tracks, `TrackMixer`), test beep source | audio |
+| `audio/` | WASAPI loopback capture, mixing (volumes up to 200 %: boosted sources get a soft limiter, `mixer::boost`; microphone, PC sound and each app kept apart for separate tracks, `TrackMixer`; app icons, `icons.rs`), test beep source | audio |
 | `hotkeys/`, `app/` | hotkey parsing/registration, keyboard hook; core process (tray, focus hook, controller, IPC) | 3 hotkeys |
 | `sound.rs` | clip sound via `PlaySound` (no audio thread while idle) | 3 hotkeys |
-| `trimmer/`, `ui/trimmer_tab.rs` | probe (frame times from the MP4 index, `mp4index.rs`), preview decoder, fast/precise export of an edit (pieces of one or more clips: one trimmed clip, one joined `_edit` clip via the concat demuxer with per-part `duration`/`outpoint` so video stays frame-exact at joins, or one file per piece); the clip editor UI (split, remove, reorder, "Add clip" from the library, undo/redo of every change to the pieces; timeline pictures, `filmstrip.rs`; the volumes of PC sound and voice, `Mix`; the preview takes what the controls leave, and the controls share rows when they fit: volumes beside the piece cards, save buttons beside the selection, the status after them) | 4 trimmer |
-| `library.rs`, `ui/library_tab.rs`, `ui/hover_preview.rs` | clip library (favorites, collections, upload records and the "App names" switch in `library.json`), cards (title: file name or the app it came from, click to see the other; right-click: upload to Streamable or Litterbox), thumbnails, a silent preview on the thumbnail while the mouse rests on it (`hover_preview.rs`: 3 to 6 short bits from across the clip, one ffmpeg per bit with the graphics card's decoder when there is one, the next bit started while one plays, killed when the mouse leaves), delete to the Recycle Bin (any listed video directly in the clips folder or an added folder, `library::deletable`), Uploads list, Streamable login | library |
+| `trimmer/`, `ui/trimmer_tab.rs` | probe (frame times from the MP4 index, `mp4index.rs`), preview decoder, fast/precise export of an edit (pieces of one or more clips: one trimmed clip, one joined `_edit` clip via the concat demuxer with per-part `duration`/`outpoint` so video stays frame-exact at joins, or one file per piece); the clip editor UI (split, remove, reorder, "Add clip" from the library, undo/redo of every change to the pieces; timeline pictures, `filmstrip.rs`; "Clip audio" and the "Advanced sound options" popup with a volume per app, PC sound for older clips and voice, `Mix`; the preview takes what the controls leave, and the controls share rows when they fit: volumes beside the piece cards, save buttons beside the selection, the status after them) | 4 trimmer |
+| `library.rs`, `ui/library_tab.rs`, `ui/hover_preview.rs` | clip library (favorites, collections, upload records and the "App names" switch in `library.json`), cards (title: file name or the app it came from, click to see the other; right-click: upload to Streamable or Litterbox), thumbnails, a silent preview on the thumbnail while the mouse rests on it (`hover_preview.rs`: 3 to 6 short bits from across the clip, one ffmpeg per bit with the graphics card's decoder when there is one, the next bit started while one plays, killed when the mouse leaves), delete to the Recycle Bin (any listed video directly in the clips folder or an added folder, `library::deletable`), Uploads list (each upload keeps its own picture in `thumbs\uploads`, so it stays after the clip is deleted; for older Streamable uploads whose clip is gone it's downloaded once from Streamable's public video info, `streamable::picture`; Litterbox has none; Forget / Remove expired delete it), Streamable login | library |
 | `update.rs`, `ui/about.rs` | GitHub release check, installer download + SHA-256 check, silent install; Settings → About (version, build commit from `build.rs`, links) | updates |
 | `ui/whats_new.rs` | "What's new" dialog the first time the window opens after an update (built-in notes per version, `settings.ui.last_seen_version`; a fresh install marks its version as seen); also Settings → About → What's new. **Every release adds its notes at the top of `HISTORY`** (a unit test fails until the current version has some) | updates |
 | `upload/` | Streamable web-flow uploader, Litterbox (its server errors, HTTP 5xx, become a plain "isn't working right now" on the Retry hover), multipart HTTP over Windows TLS, Credential Manager | uploads |

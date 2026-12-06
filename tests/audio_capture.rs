@@ -118,6 +118,12 @@ fn mono(packets: &[AudioPacket]) -> Vec<f32> {
 
 /// Records ~3 s with `selection` and returns the clip's audio (mono).
 fn record(selection: AudioSettings, name: &str) -> Vec<f32> {
+    record_tracks(selection, name).into_iter().next().map(|t| t.1).unwrap_or_default()
+}
+
+/// Records ~3 s with `selection` (separate tracks) and returns each sound
+/// track of the clip: (name, mono samples).
+fn record_tracks(selection: AudioSettings, name: &str) -> Vec<(String, Vec<f32>)> {
     let probes = snag::encode::detect::probe_all();
     let enc = probes.iter().find(|p| p.works).expect("an encoder");
     let root = std::env::temp_dir().join(format!("snag-audio-{name}-{}", std::process::id()));
@@ -154,14 +160,69 @@ fn record(selection: AudioSettings, name: &str) -> Vec<f32> {
     println!("{name}: recording from {:?} {:?}", sources.sources, sources.note);
     let clip = save_clip(&rec.session, Instant::now(), 3.0, &root, Some("Test Game")).unwrap().path;
     rec.stop();
-    let out = Command::new(snag::paths::ffmpeg_exe())
-        .args(["-v", "error", "-i"])
-        .arg(&clip)
-        .args(["-map", "0:a:0", "-f", "f32le", "-ac", "1", "-ar", "48000", "pipe:1"])
-        .output()
-        .unwrap();
+    let probe = snag::trimmer::probe(&clip).unwrap();
+    let tracks = (0..probe.audio_tracks)
+        .map(|n| {
+            let out = Command::new(snag::paths::ffmpeg_exe())
+                .args(["-v", "error", "-i"])
+                .arg(&clip)
+                .args(["-map", &format!("0:a:{n}"), "-f", "f32le", "-ac", "1", "-ar", "48000", "pipe:1"])
+                .output()
+                .unwrap();
+            let mono = out.stdout.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            (probe.track_names[n].clone(), mono)
+        })
+        .collect();
     let _ = std::fs::remove_dir_all(&root);
-    out.stdout.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+    tracks
+}
+
+/// Each app gets its own track, named after it, in both modes: "Whole PC
+/// audio" (captured on its own besides the devices) and ticked apps.
+/// Plays a quiet tone on one spare device (a digital output if there is
+/// one: nobody wears that).
+#[test]
+#[ignore = "needs a spare playback device and ffmpeg; plays a quiet tone"]
+fn apps_get_their_own_tracks() {
+    snag::logging::init("test-app-tracks");
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
+    let all = devices::render_devices().unwrap();
+    let mut spare: Vec<&RenderDevice> =
+        all.iter().filter(|d| !d.is_default && !d.name.to_lowercase().contains("headset")).collect();
+    spare.sort_by_key(|d| !(d.name.contains("S/PDIF") || d.name.contains("Digital")));
+    let dev = *spare.first().expect("a spare playback device");
+    println!("tone 440 Hz on {}", dev.name);
+    let mut a = spawn_tone(dev, 440);
+    std::thread::sleep(Duration::from_millis(1500));
+    let exe = std::env::current_exe().unwrap();
+    let helper = devices::app_display_name(&exe);
+    let check = |tracks: &[(String, Vec<f32>)], mode: &str| {
+        let names: Vec<&str> = tracks.iter().map(|t| t.0.as_str()).collect();
+        println!("{mode}: tracks {names:?}");
+        assert_eq!(names[..3], snag::audio::TRACK_NAMES, "{mode}");
+        let own = tracks.iter().find(|t| t.0 == helper).unwrap_or_else(|| panic!("{mode}: no track named {helper}"));
+        let level = tone_level(&own.1, 440.0);
+        println!("{mode}: {helper}'s track 440 Hz {level:.4}, PC sound {:.4}", tone_level(&tracks[1].1, 440.0));
+        assert!(level > AMPLITUDE * 0.3, "{mode}: the app's tone is on its track");
+        assert!(tone_level(&tracks[2].1, 440.0) < AMPLITUDE * 0.05, "{mode}: not on the voice's");
+    };
+    let separate = |s: AudioSettings| AudioSettings { separate_tracks: true, record_mic: false, ..s };
+    let whole = record_tracks(separate(AudioSettings { whole_pc: true, ..Default::default() }), "whole-apps");
+    check(&whole, "whole PC");
+    let ticked = AudioSettings {
+        whole_pc: false,
+        apps: vec![AudioAppChoice { exe: devices::exe_key(&exe), name: "helper".into(), include: true, volume: 1.0 }],
+        ..Default::default()
+    };
+    let only = record_tracks(separate(ticked), "ticked-apps");
+    check(&only, "ticked apps");
+    assert_eq!(only.len(), 4, "only the ticked app has a track");
+    // The app's icon was saved for the editor (when its exe has one).
+    println!("icon saved: {}", snag::audio::icons::path_for(&helper).is_file());
+    let _ = a.kill();
+    let _ = a.wait();
 }
 
 #[test]

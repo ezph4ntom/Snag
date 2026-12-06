@@ -58,11 +58,22 @@ pub struct ClipProbe {
     /// Recorded with separate tracks (`audio::TRACK_NAMES`): the PC's sound
     /// and the voice can still be changed.
     pub separate_audio: bool,
+    /// Each audio track's name (its handler name, else title; may be "").
+    pub track_names: Vec<String>,
     /// The file's title tag (the game a Snag clip came from).
     pub title: Option<String>,
 }
 
 impl ClipProbe {
+    /// The apps that have their own track (clips with separate tracks
+    /// since 0.8.5), in track order: track `TRACK_NAMES.len() + i` is app `i`.
+    pub fn apps(&self) -> &[String] {
+        match self.separate_audio {
+            true => &self.track_names[crate::audio::TRACK_NAMES.len()..],
+            false => &[],
+        }
+    }
+
     pub fn frame_count(&self) -> usize {
         self.times.len()
     }
@@ -180,7 +191,7 @@ pub fn probe(path: &Path) -> Result<ClipProbe> {
     }
     let audio: serde_json::Value = crate::win::hidden_command(crate::paths::ffprobe_exe())
         .args(["-v", "error", "-select_streams", "a", "-of", "json"])
-        .args(["-show_entries", "stream=codec_name,sample_rate,channels:stream_tags=handler_name"])
+        .args(["-show_entries", "stream=codec_name,sample_rate,channels:stream_tags=handler_name,title"])
         .arg(path)
         .output()
         .ok()
@@ -194,8 +205,16 @@ pub fn probe(path: &Path) -> Result<ClipProbe> {
             format!("{} {} {}", text("codec_name"), text("sample_rate"), s["channels"].as_u64().unwrap_or(0))
         })
         .collect();
-    let names = audio.iter().map(|s| s["tags"]["handler_name"].as_str().unwrap_or(""));
-    let separate_audio = names.eq(crate::audio::TRACK_NAMES);
+    let track_names: Vec<String> = audio
+        .iter()
+        .map(|s| {
+            let tag = |key: &str| s["tags"][key].as_str().map(str::trim).filter(|t| !t.is_empty());
+            tag("handler_name").or(tag("title")).unwrap_or_default().to_string()
+        })
+        .collect();
+    // The first three are always these; app tracks may follow.
+    let fixed = crate::audio::TRACK_NAMES;
+    let separate_audio = track_names.len() >= fixed.len() && track_names.iter().zip(fixed).all(|(a, b)| a == b);
     let field = |key: &str| match &stream[key] {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Number(n) => n.to_string(),
@@ -216,6 +235,7 @@ pub fn probe(path: &Path) -> Result<ClipProbe> {
         video_format,
         audio_formats,
         separate_audio,
+        track_names,
         title,
     })
 }
@@ -226,17 +246,23 @@ pub enum TrimMode {
     Precise,
 }
 
-/// How loud the PC's sound and the voice are in the saved clip (1 = as
-/// recorded). Only for clips recorded with separate tracks.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// How loud things are in the saved clip (1 = as recorded).
+#[derive(Clone, Debug, PartialEq)]
 pub struct Mix {
+    /// All of a clip's sound ("Clip audio").
+    pub clip: f32,
+    /// The PC's sound, in clips with separate tracks but no app tracks
+    /// (recorded before 0.8.5).
     pub pc: f32,
+    /// The voice (clips with separate tracks).
     pub mic: f32,
+    /// Apps by name (clips with app tracks); an app not listed is at 1.
+    pub apps: Vec<(String, f32)>,
 }
 
 impl Default for Mix {
     fn default() -> Self {
-        Mix { pc: 1.0, mic: 1.0 }
+        Mix { clip: 1.0, pc: 1.0, mic: 1.0, apps: Vec::new() }
     }
 }
 
@@ -244,43 +270,108 @@ impl Mix {
     pub const MAX: f32 = 2.0;
 
     pub fn changed(&self) -> bool {
-        *self != Mix::default()
+        self.clip != 1.0 || self.pc != 1.0 || self.mic != 1.0 || self.apps.iter().any(|a| a.1 != 1.0)
     }
 
-    /// The filter that mixes a clip's PC and microphone tracks into `[snd]`.
-    fn filter(&self) -> String {
-        // Turned up, peaks could go past full scale: round them off.
-        let limit = if self.pc > 1.0 || self.mic > 1.0 { ",alimiter=level=disabled:limit=0.98:attack=1:release=50" } else { "" };
-        format!(
-            "[0:a:1]volume={:.3}[pc];[0:a:2]volume={:.3}[mic];[pc][mic]amerge=inputs=2,pan=stereo|c0=c0+c2|c1=c1+c3{limit}[snd]",
-            self.pc, self.mic
-        )
+    pub fn app(&self, name: &str) -> f32 {
+        self.apps.iter().find(|a| a.0 == name).map_or(1.0, |a| a.1)
+    }
+
+    pub fn app_mut(&mut self, name: &str) -> &mut f32 {
+        let i = match self.apps.iter().position(|a| a.0 == name) {
+            Some(i) => i,
+            None => {
+                self.apps.push((name.to_string(), 1.0));
+                self.apps.len() - 1
+            }
+        };
+        &mut self.apps[i].1
+    }
+
+    /// The clip's sound is made from its app tracks (an app's volume was
+    /// changed); else from its PC sound track.
+    fn uses_apps(&self, probe: &ClipProbe) -> bool {
+        probe.apps().iter().any(|a| self.app(a) != 1.0)
+    }
+
+    /// Whether this changes `probe`'s sound.
+    pub fn changes(&self, probe: &ClipProbe) -> bool {
+        if probe.audio_tracks == 0 {
+            return false;
+        }
+        let pc = probe.apps().is_empty() && self.pc != 1.0;
+        self.clip != 1.0 || probe.separate_audio && (self.mic != 1.0 || pc || self.uses_apps(probe))
+    }
+
+    /// The tracks that make `probe`'s sound and the volume of each (track
+    /// numbers count from 0 = the first sound track). Tracks at 0 % are
+    /// listed too.
+    pub fn gains(&self, probe: &ClipProbe) -> Vec<(usize, f32)> {
+        if !probe.separate_audio {
+            return vec![(0, self.clip)];
+        }
+        let fixed = crate::audio::TRACK_NAMES.len();
+        let apps = self.uses_apps(probe);
+        // The PC sound and the apps hold the same sound: one or the other.
+        let pc = if apps { 0.0 } else if probe.apps().is_empty() { self.pc } else { 1.0 };
+        let mut g = vec![(1, pc * self.clip), (2, self.mic * self.clip)];
+        for (i, name) in probe.apps().iter().enumerate() {
+            g.push((fixed + i, if apps { self.app(name) * self.clip } else { 0.0 }));
+        }
+        g
+    }
+
+    /// The filter that makes `probe`'s sound, as `[snd]` (stereo).
+    fn filter(&self, probe: &ClipProbe) -> String {
+        let gains: Vec<(usize, f32)> = self.gains(probe).into_iter().filter(|g| g.1 > 0.0).collect();
+        let Some(&(first, _)) = gains.first() else {
+            return "[0:a:0]volume=0,aformat=channel_layouts=stereo[snd]".into();
+        };
+        // Turned up, or several tracks added up: peaks could go past full
+        // scale. Round them off.
+        let limit = if gains.iter().any(|g| g.1 > 1.0) || gains.len() > 2 {
+            ",alimiter=level=disabled:limit=0.98:attack=1:release=50"
+        } else {
+            ""
+        };
+        if gains.len() == 1 {
+            return format!("[0:a:{first}]volume={:.3},aformat=channel_layouts=stereo{limit}[snd]", gains[0].1);
+        }
+        let mut f = String::new();
+        for (k, (track, gain)) in gains.iter().enumerate() {
+            f.push_str(&format!("[0:a:{track}]volume={gain:.3},aformat=channel_layouts=stereo[s{k}];"));
+        }
+        let n = gains.len();
+        let side = |c: usize| (0..n).map(|k| format!("c{}", 2 * k + c)).collect::<Vec<_>>().join("+");
+        f.push_str(&(0..n).map(|k| format!("[s{k}]")).collect::<String>());
+        f.push_str(&format!("amerge=inputs={n},pan=stereo|c0={}|c1={}{limit}[snd]", side(0), side(1)));
+        f
     }
 }
 
 /// What becomes of a piece's sound tracks.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Sound {
     /// All of them stay.
     Keep,
     /// Only the first (in a clip with separate tracks: the whole mix).
     First,
-    /// One track, the PC's sound and the voice mixed again. The separate
-    /// tracks are left out: a voice turned off must not be in the file.
+    /// One track, mixed again at the chosen volumes. The separate tracks
+    /// are left out: a voice or an app turned off must not be in the file.
     Mix(Mix),
 }
 
 impl Sound {
-    fn of(probe: &ClipProbe, mix: Mix, one_track: bool) -> Sound {
-        match (probe.separate_audio && mix.changed(), one_track) {
-            (true, _) => Sound::Mix(mix),
+    fn of(probe: &ClipProbe, mix: &Mix, one_track: bool) -> Sound {
+        match (mix.changes(probe), one_track) {
+            (true, _) => Sound::Mix(mix.clone()),
             (false, true) => Sound::First,
             (false, false) => Sound::Keep,
         }
     }
 
     /// The formats (see `ClipProbe::audio_formats`) of the tracks it leaves.
-    fn formats(self, probe: &ClipProbe) -> Vec<String> {
+    fn formats(&self, probe: &ClipProbe) -> Vec<String> {
         match self {
             Sound::Keep => probe.audio_formats.clone(),
             Sound::First => probe.audio_formats.iter().take(1).cloned().collect(),
@@ -290,11 +381,14 @@ impl Sound {
 }
 
 /// Pieces joined into one clip get a single sound track, the mix, if the
-/// volumes were changed or only some of the clips have separate tracks (the
-/// others' sound would be missing from those).
-fn one_track(pieces: &[Piece], mix: Mix) -> bool {
-    let separate = pieces.iter().filter(|p| p.probe.separate_audio).count();
-    separate > 0 && (mix.changed() || separate < pieces.len())
+/// volumes change any of them, or the clips with separate tracks don't
+/// all have the same tracks (one's voice or app tracks would be missing
+/// from, or mislabeled in, the others).
+fn one_track(pieces: &[Piece], mix: &Mix) -> bool {
+    let Some(first) = pieces.first() else { return false };
+    let separate = pieces.iter().any(|p| p.probe.separate_audio);
+    let differ = pieces.iter().any(|p| p.probe.track_names != first.probe.track_names);
+    pieces.iter().any(|p| mix.changes(&p.probe)) || separate && differ
 }
 
 #[derive(Clone, Debug)]
@@ -342,7 +436,7 @@ pub fn trim(probe: &ClipProbe, job: &TrimJob, progress: &dyn Fn(f32), cancel: &A
     };
     let part = PartFiles(vec![dir.join(format!(".{stem}.trim.part.mp4"))]);
     log::info!("trim {:?}: {}..={} of {} -> {}", job.mode, job.start, job.end, src.display(), final_path.display());
-    let how = How { mode: job.mode, encoder: job.encoder, hevc_ok: job.hevc_ok, sound: Sound::of(probe, job.mix, false), fit: None };
+    let how = How { mode: job.mode, encoder: job.encoder, hevc_ok: job.hevc_ok, sound: Sound::of(probe, &job.mix, false), fit: None };
     cut(probe, job.start, job.end, &how, &part.0[0], progress, cancel)?;
     // The trimmed clip keeps the original's dates, so it stays in its place
     // in date-sorted lists instead of jumping to "newest".
@@ -380,7 +474,7 @@ fn cut(
     progress: &dyn Fn(f32),
     cancel: &AtomicBool,
 ) -> Result<usize> {
-    let How { mode, encoder, hevc_ok, sound, fit } = *how;
+    let How { mode, encoder, hevc_ok, ref sound, fit } = *how;
     let src = &probe.path;
     let start = effective_start(probe, start, mode);
     let mut frames = end - start + 1;
@@ -401,7 +495,7 @@ fn cut(
                 Sound::First => cmd.args(["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy"]),
                 // The video is still copied; only the sound is made anew.
                 Sound::Mix(mix) => cmd
-                    .args(["-filter_complex", &mix.filter(), "-map", "0:v:0", "-map", "[snd]"])
+                    .args(["-filter_complex", &mix.filter(probe), "-map", "0:v:0", "-map", "[snd]"])
                     .args(["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]),
             };
             cmd.args(["-avoid_negative_ts", "make_zero"]);
@@ -417,7 +511,7 @@ fn cut(
                         Sound::Keep => cmd.args(["-map", "0:v:0", "-map", "0:a?", "-b:a", "160k"]),
                         Sound::First => cmd.args(["-map", "0:v:0", "-map", "0:a:0?", "-b:a", "160k"]),
                         Sound::Mix(mix) => cmd
-                            .args(["-filter_complex", &mix.filter(), "-map", "0:v:0", "-map", "[snd]"])
+                            .args(["-filter_complex", &mix.filter(probe), "-map", "0:v:0", "-map", "[snd]"])
                             .args(["-b:a", "192k", "-ar", "48000"]),
                     };
                     cmd.args(["-c:a", "aac"]);
@@ -430,7 +524,7 @@ fn cut(
                     let seconds = frames as f64 / probe.fps.max(1.0);
                     frames = ((seconds * f.fps as f64).round() as usize).max(1);
                     if let Sound::Mix(mix) = sound {
-                        cmd.args(["-filter_complex", &mix.filter()]);
+                        cmd.args(["-filter_complex", &mix.filter(probe)]);
                     } else if probe.audio_tracks < f.audio_tracks {
                         // Silence for the tracks this clip doesn't have
                         // (input 1, right after the clip).
@@ -617,7 +711,7 @@ impl Piece {
 }
 
 /// Why `pieces` can't be joined without re-encoding (None: they can).
-pub fn fast_join_problem(pieces: &[Piece], mix: Mix) -> Option<&'static str> {
+pub fn fast_join_problem(pieces: &[Piece], mix: &Mix) -> Option<&'static str> {
     let first = &pieces.first()?.probe;
     let one = one_track(pieces, mix);
     let tracks = |p: &ClipProbe| Sound::of(p, mix, one).formats(p);
@@ -678,7 +772,7 @@ pub fn export(job: &EditJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Res
                 output: Output::NewFile,
                 encoder: job.encoder,
                 hevc_ok: job.hevc_ok,
-                mix: job.mix,
+                mix: job.mix.clone(),
             };
             out.push(trim(&p.probe, &trim_job, &|f| progress(share(done, frames, f)), cancel)?);
             done += frames;
@@ -695,15 +789,15 @@ pub fn export(job: &EditJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Res
 fn join(job: &EditJob, total: usize, progress: &dyn Fn(usize, usize, f32), cancel: &AtomicBool) -> Result<PathBuf> {
     let first = &job.pieces[0].probe;
     if job.mode == TrimMode::Fast {
-        if let Some(why) = fast_join_problem(&job.pieces, job.mix) {
+        if let Some(why) = fast_join_problem(&job.pieces, &job.mix) {
             bail!("{why}: they can only be joined in Precise mode");
         }
     }
     let dir = first.path.parent().unwrap_or(Path::new("."));
     let stem = first.path.file_stem().unwrap_or_default().to_string_lossy().to_string();
     let final_path = crate::win::unique_path(dir, &format!("{stem}_edit"), "mp4");
-    let one = one_track(&job.pieces, job.mix);
-    let tracks = |p: &ClipProbe| Sound::of(p, job.mix, one).formats(p).len();
+    let one = one_track(&job.pieces, &job.mix);
+    let tracks = |p: &ClipProbe| Sound::of(p, &job.mix, one).formats(p).len();
     let hevc = job.hevc_ok && first.is_hevc();
     let fit = (job.mode == TrimMode::Precise).then(|| Fit {
         // Even sizes (the encoders need them).
@@ -734,7 +828,7 @@ fn join(job: &EditJob, total: usize, progress: &dyn Fn(usize, usize, f32), cance
             mode: job.mode,
             encoder: job.encoder,
             hevc_ok: job.hevc_ok,
-            sound: Sound::of(&p.probe, job.mix, one),
+            sound: Sound::of(&p.probe, &job.mix, one),
             fit: fit.as_ref(),
         };
         let written = cut(&p.probe, p.start, p.end, &how, &part, &|f| progress(done, frames, f), cancel)?;
@@ -766,7 +860,7 @@ fn join(job: &EditJob, total: usize, progress: &dyn Fn(usize, usize, f32), cance
         .arg(&list)
         .args(["-map", "0", "-c", "copy"]);
     if !one && first.separate_audio {
-        cmd.args(crate::encode::ffmpeg::track_args());
+        cmd.args(crate::encode::ffmpeg::track_args(&first.track_names));
     }
     if let Some(t) = &first.title {
         cmd.args(["-metadata", &format!("title={t}")]);
@@ -825,21 +919,28 @@ mod tests {
             video_format: "h264 yuv420p High 42".into(),
             audio_formats: vec!["aac 48000 2".into()],
             separate_audio: false,
+            track_names: vec![String::new()],
             title: None,
         }
+    }
+
+    /// A clip with separate tracks, and own tracks for `apps`.
+    fn separate(apps: &[&str]) -> ClipProbe {
+        let mut p = probe_with(vec![0, 60], 120);
+        p.track_names = crate::audio::TRACK_NAMES.iter().chain(apps).map(|s| s.to_string()).collect();
+        p.audio_tracks = p.track_names.len();
+        p.audio_formats = vec!["aac 48000 2".into(); p.audio_tracks];
+        p.separate_audio = true;
+        p
     }
 
     #[test]
     fn separate_tracks_join_with_clips_that_have_one() {
         let one = Arc::new(probe_with(vec![0, 60], 120));
-        let mut p = probe_with(vec![0, 60], 120);
-        p.audio_tracks = 3;
-        p.audio_formats = vec!["aac 48000 2".into(); 3];
-        p.separate_audio = true;
-        let three = Arc::new(p);
+        let three = Arc::new(separate(&[]));
         let (a, b) = (Piece::whole(one.clone()), Piece::whole(three.clone()));
-        let same = Mix::default();
-        let muted = Mix { mic: 0.0, ..same };
+        let same = &Mix::default();
+        let muted = &Mix { mic: 0.0, ..same.clone() };
         // Unchanged volumes: a clip keeps its tracks, unless it's joined with
         // one that has only the mix.
         assert!(!one_track(std::slice::from_ref(&b), same) && !one_track(&[b.clone(), b.clone()], same));
@@ -848,16 +949,64 @@ mod tests {
         // Changed: the clips with separate tracks are mixed again into one
         // track (never keeping the voice's own track); others stay.
         assert!(one_track(&[b.clone(), b.clone()], muted));
-        assert_eq!(Sound::of(&three, muted, true), Sound::Mix(muted));
-        assert_eq!(Sound::of(&three, muted, false), Sound::Mix(muted));
+        assert_eq!(Sound::of(&three, muted, true), Sound::Mix(muted.clone()));
+        assert_eq!(Sound::of(&three, muted, false), Sound::Mix(muted.clone()));
         assert_eq!(Sound::of(&one, muted, true), Sound::First);
         assert_eq!(Sound::of(&one, muted, false), Sound::Keep);
         assert_eq!(fast_join_problem(&[a.clone(), b.clone()], muted), None);
         // Clips without separate tracks don't care about the volumes.
-        assert!(!one_track(&[a.clone(), a], muted));
+        assert!(!one_track(&[a.clone(), a.clone()], muted));
         // Only a boost needs the limiter.
-        assert!(!muted.filter().contains("alimiter"));
-        assert!(Mix { pc: 1.5, ..same }.filter().contains("alimiter"));
+        assert!(!muted.filter(&three).contains("alimiter"));
+        assert!(Mix { pc: 1.5, ..same.clone() }.filter(&three).contains("alimiter"));
+        // "Clip audio" changes every clip with sound, separate tracks or not.
+        let quieter = &Mix { clip: 0.5, ..same.clone() };
+        assert_eq!(Sound::of(&one, quieter, false), Sound::Mix(quieter.clone()));
+        assert_eq!(quieter.filter(&one), "[0:a:0]volume=0.500,aformat=channel_layouts=stereo[snd]");
+        assert!(one_track(&[a.clone(), a.clone()], quieter));
+        let mut silent = probe_with(vec![0], 10);
+        silent.audio_tracks = 0;
+        assert!(!quieter.changes(&silent));
+    }
+
+    #[test]
+    fn app_volumes_remix_from_the_app_tracks() {
+        let clip = separate(&["Game", "Discord"]);
+        assert_eq!(clip.apps(), ["Game", "Discord"]);
+        let mut mix = Mix::default();
+        assert!(!mix.changes(&clip));
+        // The voice alone: the PC sound track and the voice.
+        mix.mic = 0.0;
+        assert_eq!(mix.gains(&clip), [(1, 1.0), (2, 0.0), (3, 0.0), (4, 0.0)]);
+        assert!(mix.filter(&clip).starts_with("[0:a:1]volume=1.000"));
+        // An app changed: made from the app tracks instead of the PC sound.
+        *mix.app_mut("Discord") = 0.5;
+        mix.mic = 1.0;
+        mix.clip = 0.8;
+        assert!(mix.changes(&clip));
+        let g = mix.gains(&clip);
+        assert_eq!(g[0], (1, 0.0));
+        assert!((g[1].1 - 0.8).abs() < 1e-6 && (g[2].1 - 0.8).abs() < 1e-6 && (g[3].1 - 0.4).abs() < 1e-6);
+        let f = mix.filter(&clip);
+        assert!(f.contains("[0:a:3]volume=0.800") && f.contains("[0:a:4]volume=0.400") && f.contains("[0:a:2]volume=0.800"), "{f}");
+        assert!(f.contains("amerge=inputs=3,pan=stereo|c0=c0+c2+c4|c1=c1+c3+c5") && f.contains("alimiter"), "{f}");
+        assert!(!f.contains("[0:a:1]"), "not the PC sound as well: {f}");
+        // An app this clip doesn't have, or the old PC sound slider, change
+        // nothing here.
+        let other = Mix { apps: vec![("Spotify".into(), 0.0)], pc: 0.3, ..Mix::default() };
+        assert!(!other.changes(&clip));
+        assert!(other.changes(&separate(&[])), "the PC sound slider is for older clips");
+        // Everything off: silence, still a track.
+        let off = Mix { clip: 0.0, ..Mix::default() };
+        assert_eq!(off.filter(&clip), "[0:a:0]volume=0,aformat=channel_layouts=stereo[snd]");
+
+        // Joins keep separate tracks only when every clip has the same ones.
+        let (a, b) = (Piece::whole(Arc::new(clip.clone())), Piece::whole(Arc::new(separate(&["Game"]))));
+        let same = &Mix::default();
+        assert!(!one_track(&[a.clone(), a.clone()], same));
+        assert!(one_track(&[a.clone(), b.clone()], same));
+        assert!(one_track(&[a.clone(), a], &Mix { apps: vec![("Game".into(), 0.5)], ..Mix::default() }));
+        assert!(!one_track(&[b.clone(), b], &Mix { apps: vec![("Discord".into(), 0.5)], ..Mix::default() }));
     }
 
     #[test]
@@ -905,7 +1054,7 @@ mod tests {
 
         // Pieces of one clip always join losslessly; other clips only when
         // their size, frame rate and formats match.
-        let mix = Mix::default();
+        let mix = &Mix::default();
         assert_eq!(fast_join_problem(&[a.clone(), b.clone()], mix), None);
         let mut other = probe_with(vec![0, 60], 120);
         other.path = PathBuf::from("other.mp4");

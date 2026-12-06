@@ -101,8 +101,13 @@ struct Loaded {
     playing: Option<(Instant, usize)>,
     /// The clip's sound while playing (follows `playing`).
     audio: Option<AudioPlayer>,
-    /// How loud the PC's sound and the voice are in the saved clip.
+    /// How loud the clip's sound, each app and the voice are in the saved
+    /// clip.
     mix: Mix,
+    /// "Advanced sound options" is open.
+    sound_open: bool,
+    /// App icons for the sound options, by app name (None: none saved).
+    icons: std::collections::HashMap<String, Option<TextureHandle>>,
     /// Timeline pictures, the most recently shown clip last.
     strips: Vec<Strip>,
     drag: Option<Drag>,
@@ -134,6 +139,8 @@ impl Loaded {
             playing: None,
             audio: None,
             mix: Mix::default(),
+            sound_open: false,
+            icons: Default::default(),
             strips: Vec::new(),
             drag: None,
             drag_before: None,
@@ -729,7 +736,7 @@ impl TrimmerTab {
         // (on its own row under them otherwise): the rows saved go to the
         // preview.
         ui.add_space(6.0);
-        let has_mix = l.pieces.iter().any(|p| p.probe.separate_audio);
+        let has_mix = l.pieces.iter().any(|p| p.probe.audio_tracks > 0);
         let can_add = !adding && !busy;
         const MIX_GAP: f32 = 24.0;
         if has_mix && pieces_width(ui, l.pieces.len()) + MIX_GAP + mix_width(ui) <= ui.available_width() {
@@ -756,7 +763,7 @@ impl TrimmerTab {
         // ---- selection info + export -----------------------------------------
         let piece = l.piece().clone();
         let eff = piece.first(mode);
-        let join_problem = if several && mode == TrimMode::Fast { fast_join_problem(&l.pieces, l.mix) } else { None };
+        let join_problem = if several && mode == TrimMode::Fast { fast_join_problem(&l.pieces, &l.mix) } else { None };
         // The selection, then Mode + the save buttons on the same row when
         // they fit (moving down whole when they don't), then the status.
         let mut save = None;
@@ -1034,7 +1041,7 @@ impl TrimmerTab {
         }
         let encoder = shared.settings.video.encoder;
         let hevc_ok = shared.settings.hardware.as_ref().is_some_and(|h| h.can_hevc(encoder));
-        let mix = l.mix;
+        let mix = l.mix.clone();
         let pieces = l.pieces.clone();
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1067,12 +1074,11 @@ fn sync_audio(l: &mut Loaded, volume: f32) {
         Some((t0, f0)) if l.probe.audio_tracks > 0 => {
             if l.audio.as_ref().is_none_or(|a| a.anchor != t0) {
                 let from = l.probe.audio_seek_time(f0);
-                let mix = l.probe.separate_audio.then_some(l.mix);
-                l.audio = Some(AudioPlayer::start(&l.probe.path, from, t0, volume, mix));
+                l.audio = Some(AudioPlayer::start(&l.probe, from, t0, volume, &l.mix));
             }
             if let Some(a) = &l.audio {
                 a.set_volume(volume);
-                a.set_mix(l.mix);
+                a.set_mix(&l.probe, &l.mix);
             }
         }
         _ => l.audio = None,
@@ -1243,42 +1249,191 @@ fn show(ctx: &egui::Context, l: &mut Loaded, cache_index: usize) {
     l.shown = Some(f.index);
 }
 
-/// Clips with separate tracks: how loud the PC's sound and the voice are in
-/// the saved clip.
+/// How loud the clip's sound is in the saved clip ("Clip audio") and, for
+/// clips with separate tracks, "Advanced sound options": each app, the PC
+/// sound of clips recorded before app tracks, and your voice.
 fn mix_row(ui: &mut egui::Ui, l: &mut Loaded, shared: &Shared, short: bool) {
-    const TIP: &str = "How loud this is in the saved clip. Double-click: as recorded.";
     let theme = shared.theme.clone();
+    let separate = l.pieces.iter().any(|p| p.probe.separate_audio);
     ui.horizontal_wrapped(|ui| {
         // Labels, sliders and the button share a middle line.
         ui.set_row_height(28.0);
-        let slider = |ui: &mut egui::Ui, label: &str, value: &mut f32| {
-            // Label, slider and value stay together when the row wraps.
-            if ui.available_size_before_wrap().x < 250.0 {
+        ui.label("Clip audio").on_hover_text(CLIP_TIP);
+        volume_slider(ui, &theme, &mut l.mix.clip, CLIP_TIP);
+        if separate {
+            if ui.available_size_before_wrap().x < super::widgets::button_width(ui, ADVANCED) {
                 ui.end_row();
             }
-            ui.label(label).on_hover_text(TIP);
-            if super::widgets::pill_slider_to(ui, &theme, value, Mix::MAX, MIX_SLIDER_W).on_hover_text(TIP).changed() {
-                *value = (*value * 100.0).round() / 100.0;
+            let button = egui::Button::new(ADVANCED).selected(l.sound_open);
+            let resp = ui.add(button).on_hover_text("Each app's sound and your voice");
+            if resp.clicked() {
+                l.sound_open = !l.sound_open;
             }
-            super::widgets::label_w(ui, &format!("{:.0} %", *value * 100.0), MIX_VALUE_W);
-        };
-        slider(ui, "PC sound", &mut l.mix.pc);
-        slider(ui, "Your voice", &mut l.mix.mic);
-        let muted = l.mix.mic == 0.0;
+            let Loaded { pieces, mix, icons, sound_open, .. } = l;
+            egui::Popup::from_response(&resp)
+                .open_bool(sound_open)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| sound_options(ui, pieces, mix, icons, shared));
+        }
+        let some_plain = l.pieces.iter().any(|p| p.probe.audio_tracks > 0 && !p.probe.separate_audio);
+        let beyond_clip = Mix { clip: 1.0, ..l.mix.clone() }.changed();
+        if some_plain && beyond_clip {
+            ui.label(dim(shared, "(clips recorded without separate tracks: only Clip audio)"));
+        }
+    });
+    ui.add_space(if short { 0.0 } else { 4.0 });
+}
+
+const ADVANCED: &str = "Advanced sound options";
+const CLIP_TIP: &str = "How loud the clip's sound is in the saved clip. Double-click: as recorded.";
+
+/// A 0-200 % volume slider and its value.
+fn volume_slider(ui: &mut egui::Ui, theme: &crate::themes::Theme, value: &mut f32, tip: &str) {
+    if super::widgets::pill_slider_to(ui, theme, value, Mix::MAX, MIX_SLIDER_W).on_hover_text(tip).changed() {
+        *value = (*value * 100.0).round() / 100.0;
+    }
+    super::widgets::label_w(ui, &format!("{:.0} %", *value * 100.0), MIX_VALUE_W);
+}
+
+/// What a row of the sound options stands for (its icon).
+enum Who<'a> {
+    App(&'a str),
+    Others,
+    Pc,
+    Voice,
+}
+
+/// The "Advanced sound options" popup: one row per app (in the order the
+/// pieces have them), the PC sound for clips without app tracks, your voice.
+fn sound_options(
+    ui: &mut egui::Ui,
+    pieces: &[Piece],
+    mix: &mut Mix,
+    icons: &mut std::collections::HashMap<String, Option<TextureHandle>>,
+    shared: &Shared,
+) {
+    const TIP: &str = "How loud this is in the saved clip. Double-click: as recorded.";
+    let theme = shared.theme.clone();
+    let mut apps: Vec<&str> = Vec::new();
+    for p in pieces {
+        for a in p.probe.apps() {
+            if !apps.contains(&a.as_str()) {
+                apps.push(a);
+            }
+        }
+    }
+    let old = pieces.iter().any(|p| p.probe.separate_audio && p.probe.apps().is_empty());
+    ui.set_min_width(330.0);
+    ui.label(RichText::new("Sound in the saved clip").strong());
+    ui.add_space(4.0);
+    let name_w = apps
+        .iter()
+        .map(|a| super::widgets::text_width(ui, *a, egui::TextStyle::Body))
+        .chain(["PC sound", "Your voice"].map(|t| super::widgets::text_width(ui, t, egui::TextStyle::Body)))
+        .fold(0.0f32, f32::max)
+        .min(170.0);
+    let row = |ui: &mut egui::Ui, who: Who, label: &str, value: &mut f32, icons: &mut std::collections::HashMap<String, Option<TextureHandle>>| {
+        ui.horizontal(|ui| {
+            ui.set_height(30.0);
+            row_icon(ui, &who, icons, &theme);
+            ui.allocate_ui_with_layout(vec2(name_w, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_width(name_w);
+                ui.add(egui::Label::new(label).truncate()).on_hover_text(label);
+            });
+            volume_slider(ui, &theme, value, TIP);
+        });
+    };
+    for name in &apps {
+        let who = if *name == crate::audio::OTHER_APPS { Who::Others } else { Who::App(name) };
+        let mut v = mix.app(name);
+        row(ui, who, name, &mut v, icons);
+        if v != mix.app(name) {
+            *mix.app_mut(name) = v;
+        }
+    }
+    if old {
+        let label = if apps.is_empty() { "PC sound" } else { "PC sound (older clips)" };
+        row(ui, Who::Pc, label, &mut mix.pc, icons);
+    }
+    row(ui, Who::Voice, "Your voice", &mut mix.mic, icons);
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let muted = mix.mic == 0.0;
         let c = &shared.theme.colors;
         let mute = match muted {
             true => egui::Button::new(RichText::new("Mute voice").color(c.accent_text.0)).fill(c.accent.0),
             false => egui::Button::new("Mute voice"),
         };
         if ui.add(mute.small().selected(muted)).on_hover_text("Leave your voice out of the saved clip").clicked() {
-            l.mix.mic = if muted { 1.0 } else { 0.0 };
+            mix.mic = if muted { 1.0 } else { 0.0 };
         }
-        let some_without = l.pieces.iter().any(|p| p.probe.audio_tracks > 0 && !p.probe.separate_audio);
-        if some_without && l.mix.changed() {
-            ui.label(dim(shared, "(not in clips recorded without separate tracks)"));
+        let reset = Mix { clip: mix.clip, ..Mix::default() };
+        if ui.add_enabled(*mix != reset, egui::Button::new("As recorded").small()).on_hover_text("Every app and your voice at 100 %").clicked() {
+            *mix = reset;
         }
     });
-    ui.add_space(if short { 0.0 } else { 4.0 });
+    if apps.is_empty() && !old {
+        ui.label(dim(shared, "No app had its own track in these clips."));
+    } else if apps.is_empty() {
+        ui.label(dim(shared, "Clips from Snag 0.8.5 on have a track for each app."));
+    }
+}
+
+/// A row's icon: the app's own (saved by the recorder), else its initial;
+/// a grid for other apps, a speaker for the PC sound, a microphone.
+fn row_icon(ui: &mut egui::Ui, who: &Who, icons: &mut std::collections::HashMap<String, Option<TextureHandle>>, theme: &crate::themes::Theme) {
+    let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+    let p = ui.painter();
+    let c = &theme.colors;
+    match who {
+        Who::App(name) => {
+            let tex = icons.entry(name.to_string()).or_insert_with(|| {
+                let (w, h, rgba) = read_icon(&crate::audio::icons::path_for(name))?;
+                let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                Some(ui.ctx().load_texture(format!("app-icon-{name}"), img, TextureOptions::LINEAR))
+            });
+            match tex {
+                Some(t) => {
+                    p.image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                }
+                None => {
+                    p.rect_filled(rect.shrink(1.0), 5.0, c.accent.0);
+                    let letter = name.chars().next().unwrap_or('?').to_uppercase().to_string();
+                    p.text(rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(13.0), c.accent_text.0);
+                }
+            }
+        }
+        Who::Others => {
+            let s = rect.shrink(4.0);
+            let cell = (s.width() - 2.0) / 2.0;
+            for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                let min = s.min + vec2(x * (cell + 2.0), y * (cell + 2.0));
+                p.rect_filled(Rect::from_min_size(min, vec2(cell, cell)), 2.0, c.text_dim.0);
+            }
+        }
+        Who::Pc => super::chrome::paint_icon(p, rect, super::chrome::Icon::Sound, c.text_dim.0),
+        Who::Voice => {
+            // A microphone: capsule, cradle, stand.
+            let u = rect.width() / 20.0;
+            let at = |x: f32, y: f32| rect.center() + vec2(x, y) * u;
+            let stroke = Stroke::new(1.6 * u.max(0.75), c.text_dim.0);
+            p.rect_filled(Rect::from_min_max(at(-3.0, -8.0), at(3.0, 3.0)), 3.0 * u, c.text_dim.0);
+            let cradle: Vec<Pos2> =
+                (0..=12).map(|i| std::f32::consts::PI * i as f32 / 12.0).map(|a| at(-6.0 * a.cos(), 0.0 + 6.0 * a.sin())).collect();
+            p.add(egui::Shape::line(cradle, stroke));
+            p.line_segment([at(0.0, 6.0), at(0.0, 9.0)], stroke);
+        }
+    }
+}
+
+/// A saved app icon (a small RGBA PNG).
+fn read_icon(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).ok()?));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    (info.color_type == png::ColorType::Rgba && info.width <= 256 && info.height <= 256)
+        .then(|| (info.width, info.height, buf[..(info.width * info.height * 4) as usize].to_vec()))
 }
 
 /// A piece's card in [`pieces_strip`] (flatter in a `short` window).
@@ -1315,7 +1470,7 @@ fn pieces_width(ui: &egui::Ui, n: usize) -> f32 {
 fn mix_width(ui: &egui::Ui) -> f32 {
     let sp = ui.spacing().item_spacing.x;
     let text = |t: &str| super::widgets::text_width(ui, t, egui::TextStyle::Body);
-    text("PC sound") + text("Your voice") + 2.0 * (MIX_SLIDER_W + MIX_VALUE_W) + super::widgets::button_width(ui, "Mute voice") + 7.0 * sp
+    text("Clip audio") + MIX_SLIDER_W + MIX_VALUE_W + super::widgets::button_width(ui, ADVANCED) + 4.0 * sp
 }
 
 const MIX_SLIDER_W: f32 = 120.0;
@@ -1656,6 +1811,7 @@ mod tests {
             video_format: String::new(),
             audio_formats: Vec::new(),
             separate_audio: false,
+            track_names: Vec::new(),
             title: None,
         })
     }

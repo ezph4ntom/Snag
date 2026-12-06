@@ -6,7 +6,7 @@
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use snag::audio::{AudioPacket, AudioSource, AudioSourceFactory, BeepSource, frames_from_100ns};
+use snag::audio::{AppId, AudioPacket, AudioSource, AudioSourceFactory, BeepSource, frames_from_100ns};
 use snag::buffer::clip::save_clip;
 use snag::buffer::source::{FrameSource, SyntheticSource};
 use snag::buffer::{Recorder, RecorderConfig, SourceFactory};
@@ -18,15 +18,21 @@ use snag::verify::verify_clip;
 
 /// The PC beeps once a second (for measuring sync) while the "microphone"
 /// hums quietly at 440 Hz all the time (too quiet to count as a beep).
+/// With `app`, the beeps come from that app (it gets its own track).
 #[derive(Default)]
 struct BeepAndHum {
     beep: BeepSource,
     next: i64,
+    app: Option<Arc<AppId>>,
 }
 
 impl AudioSource for BeepAndHum {
     fn poll(&mut self, out: &mut Vec<AudioPacket>, start: u64, now: u64) {
+        let n = out.len();
         self.beep.poll(out, start, now);
+        for p in &mut out[n..] {
+            p.app = self.app.clone();
+        }
         let until = frames_from_100ns(now as i128 - start as i128) - 960;
         if until <= self.next {
             return;
@@ -34,7 +40,7 @@ impl AudioSource for BeepAndHum {
         let tone = |i: i64| HUM * (2.0 * std::f32::consts::PI * 440.0 * i.rem_euclid(48_000) as f32 / 48_000.0).sin();
         let samples = (self.next..until).flat_map(|i| [tone(i); 2]).collect();
         let qpc_100ns = start + (self.next as i128 * 10_000_000 / 48_000) as u64;
-        out.push(AudioPacket { qpc_100ns, samples, stream: 1, mic: true });
+        out.push(AudioPacket { stream: 1, mic: true, ..AudioPacket::new(qpc_100ns, samples) });
         self.next = until;
     }
 }
@@ -76,7 +82,14 @@ fn record_clip(root: &std::path::Path, session: &str, w: u32, h: u32) -> std::pa
     record(root, session, w, h, false, false)
 }
 
+/// With `separate_audio`, the beeps come from an app called "Beeper".
 fn record(root: &std::path::Path, session: &str, w: u32, h: u32, hevc: bool, separate_audio: bool) -> std::path::PathBuf {
+    record_with(root, session, w, h, hevc, separate_audio, true)
+}
+
+/// `apps`: with separate tracks, the beeps have their own app track (else:
+/// a clip as Snag recorded them before 0.8.5, three tracks).
+fn record_with(root: &std::path::Path, session: &str, w: u32, h: u32, hevc: bool, separate_audio: bool, apps: bool) -> std::path::PathBuf {
     let probes = snag::encode::detect::probe_all();
     let enc = probes.iter().find(|p| p.works).expect("an encoder");
     let source: SourceFactory = Box::new(move || Ok(Box::new(SyntheticSource::new(w, h)) as Box<dyn FrameSource>));
@@ -97,7 +110,10 @@ fn record(root: &std::path::Path, session: &str, w: u32, h: u32, hevc: bool, sep
         },
         source,
         Some(Box::new(move || match separate_audio {
-            true => Box::new(BeepAndHum::default()) as Box<dyn AudioSource>,
+            true => {
+                let app = apps.then(|| Arc::new(AppId { exe: "beeper.exe".into(), name: "Beeper".into() }));
+                Box::new(BeepAndHum { app, ..Default::default() }) as Box<dyn AudioSource>
+            }
             false => Box::new(BeepSource::default()) as Box<dyn AudioSource>,
         }) as AudioSourceFactory),
     )
@@ -137,7 +153,7 @@ fn fast_and_precise_trims_are_frame_exact() {
     assert_eq!(p.audio_tracks, 1);
     {
         use std::io::Read;
-        let mut child = snag::trimmer::audio::spawn_decoder(&clip, p.audio_seek_time(60), false).unwrap();
+        let mut child = snag::trimmer::audio::spawn_decoder(&clip, p.audio_seek_time(60), &[0]).unwrap();
         let mut bytes = vec![0u8; 48_000 / 10 * 8];
         child.stdout.take().unwrap().read_exact(&mut bytes).unwrap();
         let _ = child.kill();
@@ -146,7 +162,7 @@ fn fast_and_precise_trims_are_frame_exact() {
         let onset = left.iter().position(|v| v.abs() > 0.05).expect("a beep in the first 100 ms");
         println!("preview audio: beep at {:.1} ms after frame 60", onset as f64 / 48.0);
         assert!(onset < 48 * 25, "preview sound starts {:.1} ms late", onset as f64 / 48.0);
-        let player = snag::trimmer::audio::AudioPlayer::start(&clip, p.audio_seek_time(0), Instant::now(), 0.0, None);
+        let player = snag::trimmer::audio::AudioPlayer::start(&p, p.audio_seek_time(0), Instant::now(), 0.0, &Mix::default());
         std::thread::sleep(Duration::from_millis(1500));
         let played = player.frames_played.load(std::sync::atomic::Ordering::Relaxed);
         player.stop_and_wait();
@@ -252,7 +268,7 @@ fn editor_joins_pieces_and_clips() {
     // 3. Clips of different sizes: Fast refuses, Precise fits the second one
     //    into the first one's 1280x720 and starts exactly on frame 75.
     let mixed = vec![piece(&a, 75, 134), piece(&small, 0, 59)];
-    assert!(fast_join_problem(&mixed, Mix::default()).is_some());
+    assert!(fast_join_problem(&mixed, &Mix::default()).is_some());
     assert!(run(mixed.clone(), TrimMode::Fast, false).is_err());
     let out = run(mixed, TrimMode::Precise, false).unwrap();
     let p = probe(&out[0]).unwrap();
@@ -296,24 +312,30 @@ fn separate_tracks_can_be_changed_afterwards() {
     let clip = Arc::new(probe(&record(&root, "a", 1280, 720, false, true)).unwrap());
     let other = Arc::new(probe(&record(&root, "b", 1280, 720, false, true)).unwrap());
     let plain = Arc::new(probe(&record_clip(&root, "c", 1280, 720)).unwrap());
+    let old = Arc::new(probe(&record_with(&root, "d", 1280, 720, false, true, false)).unwrap());
     let first = verify_clip(&clip.path, true, None).unwrap();
     println!("recorded: {}", first.summary());
     assert!(first.is_ok() && first.worst_av_offset_ms().abs() < 25.0 && first.av_offsets_ms.len() >= 3, "{}", first.summary());
-    assert!(clip.separate_audio && !plain.separate_audio, "{:?}", clip.audio_formats);
-    assert_eq!((clip.audio_tracks, plain.audio_tracks), (3, 1));
+    assert!(clip.separate_audio && old.separate_audio && !plain.separate_audio, "{:?}", clip.audio_formats);
+    // The app that played has its own track, named after it; unused app
+    // tracks are left out.
+    assert_eq!((clip.audio_tracks, old.audio_tracks, plain.audio_tracks), (4, 3, 1), "{:?}", clip.track_names);
+    assert_eq!((clip.apps(), old.apps()), (&["Beeper".to_string()][..], &[][..]));
     let near = |v: f32, want: f32| (v - want).abs() < 0.15;
     let (beep, quiet) = (|v: f32| v > 0.35, |v: f32| v < 0.06);
-    // Everything, only the PC (no hum), only the microphone (no beeps).
-    let t: Vec<_> = (0..3).map(|n| track(&clip.path, n)).collect();
+    // Everything, only the PC (no hum), only the microphone (no beeps),
+    // only the app.
+    let t: Vec<_> = (0..4).map(|n| track(&clip.path, n)).collect();
     println!("tracks (hum, peak): {t:?}");
     assert!(near(t[0].0, 1.0) && beep(t[0].1));
     assert!(near(t[1].0, 0.0) && beep(t[1].1));
     assert!(near(t[2].0, 1.0) && quiet(t[2].1));
+    assert!(near(t[3].0, 0.0) && beep(t[3].1));
 
     // The preview decodes the PC and the microphone side by side.
     {
         use std::io::Read;
-        let mut child = snag::trimmer::audio::spawn_decoder(&clip.path, clip.audio_seek_time(60), true).unwrap();
+        let mut child = snag::trimmer::audio::spawn_decoder(&clip.path, clip.audio_seek_time(60), &[1, 2]).unwrap();
         let mut bytes = vec![0u8; 48_000 / 10 * 16];
         child.stdout.take().unwrap().read_exact(&mut bytes).unwrap();
         let _ = child.kill();
@@ -322,7 +344,7 @@ fn separate_tracks_can_be_changed_afterwards() {
         let onset = s.as_chunks::<4>().0.iter().position(|f| f[0].abs() > 0.05).expect("a beep on the PC's track");
         assert!(onset < 48 * 25, "starts {:.1} ms late", onset as f64 / 48.0);
         assert!(s.as_chunks::<4>().0.iter().all(|f| f[2].abs() < 0.06), "no beep on the microphone's");
-        let player = snag::trimmer::audio::AudioPlayer::start(&clip.path, clip.audio_seek_time(0), Instant::now(), 0.0, Some(Mix::default()));
+        let player = snag::trimmer::audio::AudioPlayer::start(&clip, clip.audio_seek_time(0), Instant::now(), 0.0, &Mix::default());
         std::thread::sleep(Duration::from_millis(1200));
         let played = player.frames_played.load(std::sync::atomic::Ordering::Relaxed);
         player.stop_and_wait();
@@ -330,6 +352,7 @@ fn separate_tracks_can_be_changed_afterwards() {
     }
 
     let same = Mix::default();
+    let beeper = |v: f32| vec![("Beeper".to_string(), v)];
     let run = |pieces: Vec<Piece>, mode, mix| {
         let job = EditJob { pieces, mode, separate: false, encoder: enc, hevc_ok: false, mix };
         export(&job, &|_| {}, &AtomicBool::new(false)).unwrap().remove(0)
@@ -337,14 +360,15 @@ fn separate_tracks_can_be_changed_afterwards() {
     let piece = |p: &Arc<ClipProbe>, start, end| Piece { probe: p.clone(), start, end };
     for mode in [TrimMode::Fast, TrimMode::Precise] {
         // Volumes untouched: all three tracks stay, still changeable.
-        let out = run(vec![piece(&clip, 60, 179)], mode, same);
+        let out = run(vec![piece(&clip, 60, 179)], mode, same.clone());
         let (r, p) = (verify_clip(&out, true, None).unwrap(), probe(&out).unwrap());
         println!("{mode:?} unchanged: {}", r.summary());
         assert!(r.is_ok() && r.frames == 120, "{}", r.summary());
         assert!(p.separate_audio && near(track(&out, 2).0, 1.0) && quiet(track(&out, 2).1));
+        assert_eq!(p.apps(), ["Beeper"], "app tracks keep their names");
 
         // The voice left out: one track, beeps in sync, no hum anywhere.
-        let out = run(vec![piece(&clip, 60, 179)], mode, Mix { mic: 0.0, ..same });
+        let out = run(vec![piece(&clip, 60, 179)], mode, Mix { mic: 0.0, ..same.clone() });
         let (r, p) = (verify_clip(&out, true, None).unwrap(), probe(&out).unwrap());
         println!("{mode:?} no voice: {} {:?}", r.summary(), track(&out, 0));
         assert!(r.is_ok() && r.frames == 120 && r.first_code == first.first_code.map(|c| c + 60), "{}", r.summary());
@@ -358,26 +382,42 @@ fn separate_tracks_can_be_changed_afterwards() {
             assert!(p.bitrate_kbps() < clip.bitrate_kbps(), "the video was copied, not re-encoded");
         }
 
-        // Only the voice, twice as loud.
-        let out = run(vec![piece(&clip, 60, 179)], mode, Mix { pc: 0.0, mic: 2.0 });
+        // Only the voice, twice as loud (the app off).
+        let out = run(vec![piece(&clip, 60, 179)], mode, Mix { mic: 2.0, apps: beeper(0.0), ..same.clone() });
         println!("{mode:?} voice x2: {:?}", track(&out, 0));
         assert!((track(&out, 0).0 - 2.0).abs() < 0.3 && track(&out, 0).1 < 0.12);
+        // The app at half, the whole clip at half: beeps a quarter, hum half.
+        let out = run(vec![piece(&clip, 60, 179)], mode, Mix { clip: 0.5, apps: beeper(0.5), ..same.clone() });
+        let (r, t) = (verify_clip(&out, true, None).unwrap(), track(&out, 0));
+        println!("{mode:?} app 50 %, clip 50 %: {t:?} {}", r.summary());
+        assert!(near(t.0, 0.5) && (t.1 - 0.125 - HUM / 2.0).abs() < 0.04, "{t:?}");
+        assert!(r.worst_av_offset_ms().abs() < 25.0 && !r.av_offsets_ms.is_empty(), "{}", r.summary());
+        // Clips from before app tracks: PC sound off, the voice twice as loud.
+        let out = run(vec![piece(&old, 60, 179)], mode, Mix { pc: 0.0, mic: 2.0, ..same.clone() });
+        println!("{mode:?} older clip, voice x2: {:?}", track(&out, 0));
+        assert!((track(&out, 0).0 - 2.0).abs() < 0.3 && track(&out, 0).1 < 0.12);
 
-        // Two clips with separate tracks: still separate after joining.
-        let out = run(vec![piece(&clip, 0, 59), piece(&other, 60, 119)], mode, same);
+        // Two clips with the same tracks: still separate after joining.
+        let out = run(vec![piece(&clip, 0, 59), piece(&other, 60, 119)], mode, same.clone());
         let (r, p) = (verify_clip(&out, true, None).unwrap(), probe(&out).unwrap());
         println!("{mode:?} joined: {}", r.summary());
         assert!(p.separate_audio && r.frames == 120 && r.timing_errors.is_empty(), "{}", r.summary());
-        assert!(near(track(&out, 1).0, 0.0) && near(track(&out, 2).0, 1.0));
+        assert!(near(track(&out, 1).0, 0.0) && near(track(&out, 2).0, 1.0) && p.apps() == ["Beeper"]);
+        // Different tracks (an older clip without app tracks): one track.
+        let out = run(vec![piece(&clip, 0, 59), piece(&old, 60, 119)], mode, same.clone());
+        let (r, p) = (verify_clip(&out, true, None).unwrap(), probe(&out).unwrap());
+        println!("{mode:?} joined with an older clip: {}", r.summary());
+        assert_eq!((p.audio_tracks, r.frames), (1, 120));
+        assert!(r.worst_av_offset_ms().abs() < 30.0 && near(track(&out, 0).0, 1.0), "{}", r.summary());
 
         // ...joined with one that only has the mix: one track with it all.
-        let out = run(vec![piece(&clip, 0, 59), piece(&plain, 60, 119)], mode, same);
+        let out = run(vec![piece(&clip, 0, 59), piece(&plain, 60, 119)], mode, same.clone());
         let (r, p) = (verify_clip(&out, true, None).unwrap(), probe(&out).unwrap());
         println!("{mode:?} joined with a one-track clip: {}", r.summary());
         assert_eq!((p.audio_tracks, p.separate_audio, r.frames), (1, false, 120));
         assert!(r.worst_av_offset_ms().abs() < 30.0, "{}", r.summary());
         // ...and with the voice left out of the part that has it.
-        let out = run(vec![piece(&clip, 0, 59), piece(&plain, 60, 119)], mode, Mix { mic: 0.0, ..same });
+        let out = run(vec![piece(&clip, 0, 59), piece(&plain, 60, 119)], mode, Mix { mic: 0.0, ..same.clone() });
         let (r, p) = (verify_clip(&out, true, None).unwrap(), probe(&out).unwrap());
         println!("{mode:?} joined, no voice: {}", r.summary());
         assert_eq!((p.audio_tracks, r.frames), (1, 120));

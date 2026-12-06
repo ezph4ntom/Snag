@@ -170,7 +170,7 @@ impl ProcessLoopbackSource {
                     self.next_qpc.unwrap_or_else(|| qpc_now_100ns().saturating_sub(dur))
                 };
                 self.next_qpc = Some(qpc + dur);
-                out.push(AudioPacket { qpc_100ns: qpc, samples, stream: 0, mic: false });
+                out.push(AudioPacket::new(qpc, samples));
             }
         }
         Ok(())

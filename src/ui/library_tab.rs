@@ -88,6 +88,9 @@ type Ident = (u64, u64);
 enum Req {
     Meta(PathBuf),
     Thumb(PathBuf, Ident),
+    /// An upload's picture (see [`upload_picture`]): its key in `thumbs`,
+    /// the clip and the link.
+    UploadPic(PathBuf, PathBuf, String),
 }
 
 enum Res {
@@ -264,6 +267,8 @@ impl LibraryTab {
             ctx.copy_text(rec.url.clone());
             self.toasts.push(format!("Uploaded to {}. Link copied: {}", rec.host.name(), rec.url));
             self.copied = Some((rec.url.clone(), Instant::now()));
+            // Keep a picture of it now, in case the clip is deleted soon.
+            self.ask_upload_picture(upload_key(&rec.url), rec.path.clone(), rec.url.clone());
             self.store.uploads.push(rec);
             self.store.save();
         }
@@ -293,6 +298,27 @@ impl LibraryTab {
         if self.hover.as_ref().is_some_and(|h| h.seen.elapsed() > Duration::from_secs(1)) {
             self.hover = None;
         }
+    }
+
+    /// Asks the worker for an upload's picture (kept, made from the clip, or
+    /// downloaded from Streamable).
+    fn ask_upload_picture(&mut self, key: PathBuf, clip: PathBuf, url: String) {
+        self.thumbs.insert(key.clone(), Slot::Pending);
+        self.thumb_ident.insert(key.clone(), (0, 0));
+        let (tx, _) = self.worker.get_or_insert_with(start_worker);
+        let _ = tx.send(Req::UploadPic(key, clip, url));
+    }
+
+    /// An upload left the list: its kept picture goes too (unless another
+    /// entry has the same link).
+    fn forget_upload_picture(&mut self, url: &str) {
+        if self.store.uploads.iter().any(|u| u.url == url) {
+            return;
+        }
+        let key = upload_key(url);
+        self.thumbs.remove(&key);
+        self.thumb_ident.remove(&key);
+        let _ = std::fs::remove_file(upload_picture_path(url));
     }
 
     pub fn uploading(&self) -> usize {
@@ -1387,6 +1413,7 @@ impl LibraryTab {
         let mut forget = None;
         let mut clear_expired = false;
         let mut copy = None;
+        let mut ask_picture = Vec::new();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(ui.available_width().min(980.0));
             ui.horizontal(|ui| {
@@ -1420,7 +1447,10 @@ impl LibraryTab {
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(vec2(128.0, 72.0), Sense::hover());
                             ui.painter().rect_filled(r, 8.0, c.preview.0);
-                            match self.thumbs.get_mut(&u.path) {
+                            // The upload's own picture: kept when the clip is
+                            // deleted (see `upload_picture`).
+                            let key = upload_key(&u.url);
+                            match self.thumbs.get_mut(&key) {
                                 Some(Slot::Ready(tex, used)) => {
                                     *used = self.frame;
                                     ui.painter().add(
@@ -1429,14 +1459,7 @@ impl LibraryTab {
                                     );
                                 }
                                 Some(_) => {}
-                                None if u.path.is_file() => {
-                                    let ident = file_ident(&u.path);
-                                    self.thumbs.insert(u.path.clone(), Slot::Pending);
-                                    self.thumb_ident.insert(u.path.clone(), ident);
-                                    let (tx, _) = self.worker.get_or_insert_with(start_worker);
-                                    let _ = tx.send(Req::Thumb(u.path.clone(), ident));
-                                }
-                                None => {}
+                                None => ask_picture.push((key, u.path.clone(), u.url.clone())),
                             }
                             ui.add_space(8.0);
                             ui.vertical(|ui| {
@@ -1471,17 +1494,25 @@ impl LibraryTab {
                 ui.add_space(8.0);
             }
         });
+        for (key, clip, url) in ask_picture {
+            self.ask_upload_picture(key, clip, url);
+        }
         self.trim_textures();
         if let Some(url) = copy {
             self.apply(Action::Copy(url), ui.ctx(), shared);
             ui.ctx().request_repaint_after(Duration::from_millis(1600));
         }
         if let Some(i) = forget {
-            self.store.uploads.remove(i);
+            let gone = self.store.uploads.remove(i);
+            self.forget_upload_picture(&gone.url);
             self.store.save();
         }
         if clear_expired {
-            self.store.uploads.retain(|u| !u.expired());
+            let (expired, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.store.uploads).into_iter().partition(|u| u.expired());
+            self.store.uploads = kept;
+            for u in expired {
+                self.forget_upload_picture(&u.url);
+            }
             self.store.save();
         }
     }
@@ -1940,15 +1971,36 @@ fn start_worker() -> (Sender<Req>, Receiver<Res>) {
         .spawn(move || {
             let mut thumbs: VecDeque<(PathBuf, Ident)> = VecDeque::new();
             let mut metas: VecDeque<PathBuf> = VecDeque::new();
+            let mut pictures: VecDeque<(PathBuf, PathBuf, String)> = VecDeque::new();
             loop {
-                if thumbs.is_empty() && metas.is_empty() {
+                if thumbs.is_empty() && metas.is_empty() && pictures.is_empty() {
                     match req_rx.recv() {
-                        Ok(r) => queue(r, &mut thumbs, &mut metas),
+                        Ok(r) => queue(r, &mut thumbs, &mut metas, &mut pictures),
                         Err(_) => return,
                     }
                 }
                 while let Ok(r) = req_rx.try_recv() {
-                    queue(r, &mut thumbs, &mut metas);
+                    queue(r, &mut thumbs, &mut metas, &mut pictures);
+                }
+                // Upload pictures from a clip still on disk first (the clip
+                // may be deleted soon); downloads run on their own thread.
+                if let Some((key, clip, url)) = pictures.pop_front() {
+                    match upload_picture(&clip, &url) {
+                        Some(rgba) => {
+                            if res_tx.send(Res::Thumb(key, (0, 0), rgba)).is_err() {
+                                return;
+                            }
+                        }
+                        None => {
+                            let tx = res_tx.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("upload-picture".into())
+                                .spawn(move || {
+                                    let _ = tx.send(Res::Thumb(key, (0, 0), download_upload_picture(&url)));
+                                });
+                        }
+                    }
+                    continue;
                 }
                 // Thumbnails for cards on screen first (newest request first).
                 let res = if let Some((path, ident)) = thumbs.pop_back() {
@@ -1968,10 +2020,11 @@ fn start_worker() -> (Sender<Req>, Receiver<Res>) {
     (req_tx, res_rx)
 }
 
-fn queue(r: Req, thumbs: &mut VecDeque<(PathBuf, Ident)>, metas: &mut VecDeque<PathBuf>) {
+fn queue(r: Req, thumbs: &mut VecDeque<(PathBuf, Ident)>, metas: &mut VecDeque<PathBuf>, pictures: &mut VecDeque<(PathBuf, PathBuf, String)>) {
     match r {
         Req::Thumb(p, s) => thumbs.push_back((p, s)),
         Req::Meta(p) => metas.push_back(p),
+        Req::UploadPic(key, clip, url) => pictures.push_back((key, clip, url)),
     }
 }
 
@@ -2007,7 +2060,70 @@ fn path_hash(p: &Path) -> u64 {
     h
 }
 
-fn make_thumb(path: &Path, (stamp, size): Ident) -> Option<(u32, u32, Vec<u8>)> {
+fn make_thumb(path: &Path, ident: Ident) -> Option<(u32, u32, Vec<u8>)> {
+    read_png(&thumb_png(path, ident))
+}
+
+/// Where an upload's picture is kept (`thumbs\uploads\<hash of the link>.png`):
+/// it stays when the clip is deleted, until the upload is forgotten.
+fn upload_picture_path(url: &str) -> PathBuf {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in url.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    crate::paths::thumbs_dir().join("uploads").join(format!("{h:016x}.png"))
+}
+
+/// The key of an upload's picture in `LibraryTab::thumbs`.
+fn upload_key(url: &str) -> PathBuf {
+    PathBuf::from(format!("upload:{url}"))
+}
+
+/// An upload's picture: the one kept, else one made from the clip (and
+/// kept). None when neither exists: a Streamable video's picture can still
+/// be downloaded ([`download_upload_picture`]).
+fn upload_picture(clip: &Path, url: &str) -> Option<Option<(u32, u32, Vec<u8>)>> {
+    let kept = upload_picture_path(url);
+    if kept.is_file() {
+        return Some(read_png(&kept));
+    }
+    if clip.is_file() {
+        let made = thumb_png(clip, file_ident(clip));
+        let _ = std::fs::create_dir_all(kept.parent()?);
+        let _ = std::fs::copy(&made, &kept);
+        return Some(read_png(&made));
+    }
+    // Litterbox has no picture of its own.
+    crate::upload::streamable::shortcode_of(url).is_none().then_some(None)
+}
+
+/// Downloads a Streamable video's picture and keeps it (as a small PNG).
+fn download_upload_picture(url: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let code = crate::upload::streamable::shortcode_of(url)?;
+    let jpeg = match crate::upload::streamable::picture(code) {
+        Ok(b) => b,
+        Err(e) => {
+            log::info!("no picture for an upload: {e:#}");
+            return None;
+        }
+    };
+    let kept = upload_picture_path(url);
+    std::fs::create_dir_all(kept.parent()?).ok()?;
+    let part = kept.with_extension("jpg.part");
+    std::fs::write(&part, jpeg).ok()?;
+    let _ = crate::win::hidden_command(crate::paths::ffmpeg_exe())
+        .args(["-v", "error", "-nostdin", "-y", "-f", "image2", "-c:v", "mjpeg", "-i"])
+        .arg(&part)
+        .args(["-frames:v", "1", "-vf", &format!("scale={THUMB_W}:-2"), "-f", "image2", "-c:v", "png"])
+        .arg(&kept)
+        .status();
+    let _ = std::fs::remove_file(&part);
+    read_png(&kept)
+}
+
+/// The cached thumbnail PNG of a clip (made now if missing).
+fn thumb_png(path: &Path, (stamp, size): Ident) -> PathBuf {
     let dir = crate::paths::thumbs_dir();
     let _ = std::fs::create_dir_all(&dir);
     let png_path = dir.join(format!("{:016x}-{stamp}-{size}-{THUMB_W}.png", path_hash(path)));
@@ -2021,7 +2137,7 @@ fn make_thumb(path: &Path, (stamp, size): Ident) -> Option<(u32, u32, Vec<u8>)> 
             .arg(&png_path)
             .status();
     }
-    read_png(&png_path)
+    png_path
 }
 
 /// A small PNG (a cached thumbnail) as RGBA.

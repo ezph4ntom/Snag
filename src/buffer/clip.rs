@@ -98,7 +98,9 @@ pub fn save_clip(session: &Session, pressed_at: Instant, seconds: f64, out_dir: 
         .chain(segs.iter().map(|s| s.file.as_str()))
         .collect();
     let seconds_saved: f64 = segs.iter().map(|s| s.duration).sum();
-    write_clip(&session.dir, &names, &part, app, index_room(seconds_saved + seg_len, session.fps, session.audio))?;
+    let from = segs[0].seq as f64 * seg_len;
+    let (streams, tracks) = stream_args(session, from, from + seconds_saved);
+    write_clip(&session.dir, &names, &part, app, &streams, index_room(seconds_saved + seg_len, session.fps, tracks))?;
     std::fs::rename(&part, &final_path).with_context(|| format!("finalizing {}", final_path.display()))?;
 
     let bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
@@ -110,6 +112,30 @@ pub fn save_clip(session: &Session, pressed_at: Instant, seconds: f64, out_dir: 
         took: started.elapsed(),
         warnings,
     })
+}
+
+/// The `-map` arguments of a file saved from `session` between stream
+/// seconds `from` and `to`, and how many sound tracks it gets. With
+/// separate tracks: the video, the mix, PC sound and voice, then only the
+/// app tracks used in that time, each named after its app.
+pub fn stream_args(session: &Session, from: f64, to: f64) -> (Vec<String>, usize) {
+    let fixed = crate::audio::TRACK_NAMES.len();
+    if session.audio_tracks <= fixed {
+        return (vec!["-map".into(), "0".into()], session.audio_tracks);
+    }
+    let log = session.app_tracks.lock().map(|l| l.clone()).unwrap_or_default();
+    let apps = crate::audio::mixer::app_tracks_in(&log, from, to);
+    let mut a: Vec<String> = vec!["-map".into(), "0:v".into()];
+    for i in 0..fixed {
+        a.extend(["-map".into(), format!("0:a:{i}")]);
+    }
+    for (k, (track, name)) in apps.iter().enumerate() {
+        let out = fixed + k;
+        a.extend(["-map".into(), format!("0:a:{}", fixed + track)]);
+        a.extend([format!("-metadata:s:a:{out}"), format!("title={name}")]);
+        a.extend([format!("-metadata:s:a:{out}"), format!("handler_name={name}")]);
+    }
+    (a, fixed + apps.len())
 }
 
 /// ffmpeg arguments that tag a saved file: the app it came from (as the
@@ -126,14 +152,14 @@ pub fn tag_args(app: Option<&str>) -> Vec<String> {
 /// Remuxes the buffer files `names` (in `dir`, `init.mp4` first) into the
 /// clip `part`, writing it once (see the top of this file); if that fails,
 /// the old way.
-fn write_clip(dir: &Path, names: &[&str], part: &Path, app: Option<&str>, room: u64) -> Result<()> {
+fn write_clip(dir: &Path, names: &[&str], part: &Path, app: Option<&str>, streams: &[String], room: u64) -> Result<()> {
     let one_pass = match concat_url(names) {
-        Some(url) => remux(std::ffi::OsStr::new(&url), dir, part, app, Index::Reserve(room)),
-        None => remux_piped(dir, names, part, app, room),
+        Some(url) => remux(std::ffi::OsStr::new(&url), dir, part, app, streams, Index::Reserve(room)),
+        None => remux_piped(dir, names, part, app, streams, room),
     };
     if let Err(e) = one_pass {
         log::warn!("saving the clip in one pass failed ({e:#}); joining the segments first");
-        remux_joined(dir, names, part, app)?;
+        remux_joined(dir, names, part, app, streams)?;
     }
     Ok(())
 }
@@ -143,10 +169,10 @@ fn write_clip(dir: &Path, names: &[&str], part: &Path, app: Option<&str>, room: 
 /// 60 fps with 3 sound tracks); 24 to be safe, about 0.2 % of a clip. Too
 /// little room fails the first try (then the old way saves it); too much
 /// only leaves some empty space in the file.
-fn index_room(seconds: f64, fps: u32, audio: bool) -> u64 {
+fn index_room(seconds: f64, fps: u32, audio_tracks: usize) -> u64 {
     const PER_PACKET: f64 = 24.0;
-    // AAC packets of 1024 samples, up to 3 tracks (all, PC sound, voice).
-    let audio_packets = if audio { 3.0 * crate::audio::SAMPLE_RATE as f64 / 1024.0 } else { 0.0 };
+    // AAC packets of 1024 samples per track.
+    let audio_packets = audio_tracks as f64 * crate::audio::SAMPLE_RATE as f64 / 1024.0;
     let packets = seconds.max(1.0) * (fps.max(1) as f64 + audio_packets);
     (packets * PER_PACKET) as u64 + 64 * 1024
 }
@@ -184,11 +210,13 @@ fn concat_url(names: &[&str]) -> Option<String> {
 /// Longer clips: Snag reads the buffer files one after another and hands
 /// them to ffmpeg through a pipe, so only one is open at a time and nothing
 /// extra is written. (Measured: as fast per GB as `concat:` within 25 %.)
-fn remux_piped(dir: &Path, names: &[&str], output: &Path, app: Option<&str>, room: u64) -> Result<()> {
+fn remux_piped(dir: &Path, names: &[&str], output: &Path, app: Option<&str>, streams: &[String], room: u64) -> Result<()> {
     let mut child = std::process::Command::new(crate::paths::ffmpeg_exe())
         .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .current_dir(dir)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-i", "pipe:0", "-map", "0", "-c", "copy"])
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i", "pipe:0"])
+        .args(streams)
+        .args(["-c", "copy"])
         .args(tag_args(app))
         .args(Index::Reserve(room).args())
         .args(["-f", "mp4"])
@@ -234,7 +262,7 @@ fn remux_piped(dir: &Path, names: &[&str], output: &Path, app: Option<&str>, roo
 
 /// The fallback: byte-concatenate the files into one temp file next to the
 /// buffer, then remux that the old way.
-fn remux_joined(dir: &Path, names: &[&str], part: &Path, app: Option<&str>) -> Result<()> {
+fn remux_joined(dir: &Path, names: &[&str], part: &Path, app: Option<&str>, streams: &[String]) -> Result<()> {
     let first = names.get(1).copied().unwrap_or("clip");
     let joined = dir.join(format!("clip_{}.tmp.mp4", first.trim_end_matches(".m4s")));
     let written = (|| -> Result<()> {
@@ -248,20 +276,21 @@ fn remux_joined(dir: &Path, names: &[&str], part: &Path, app: Option<&str>) -> R
         out.flush()?;
         Ok(())
     })();
-    let result = written.and_then(|()| remux(joined.as_os_str(), dir, part, app, Index::Faststart));
+    let result = written.and_then(|()| remux(joined.as_os_str(), dir, part, app, streams, Index::Faststart));
     let _ = std::fs::remove_file(&joined);
     result
 }
 
 /// Remuxes `input` (a file, or an ffmpeg URL relative to `dir`) to `output`
 /// (an absolute path).
-fn remux(input: &std::ffi::OsStr, dir: &Path, output: &Path, app: Option<&str>, index: Index) -> Result<()> {
+fn remux(input: &std::ffi::OsStr, dir: &Path, output: &Path, app: Option<&str>, streams: &[String], index: Index) -> Result<()> {
     let out = std::process::Command::new(crate::paths::ffmpeg_exe())
         .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .current_dir(dir)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
         .arg(input)
-        .args(["-map", "0", "-c", "copy"])
+        .args(streams)
+        .args(["-c", "copy"])
         .args(tag_args(app))
         .args(index.args())
         .args(["-f", "mp4"])
@@ -295,14 +324,15 @@ mod tests {
     fn index_room_fits_the_index_with_little_to_spare() {
         // Measured: 10 min of 60 fps with 3 sound tracks needed 1 125 402
         // bytes of index. The room must hold that with a good margin...
-        let ten_min = index_room(600.0, 60, true);
+        let ten_min = index_room(600.0, 60, 3);
         assert!(ten_min > 2 * 1_125_402, "{ten_min}");
         // ...and stay a small part of the clip (2 min at 10 Mbps = 150 MB).
-        assert!(index_room(120.0, 60, true) < 150_000_000 / 200);
+        assert!(index_room(120.0, 60, 3) < 150_000_000 / 200);
         // More frames or sound tracks, more room; never nothing.
-        assert!(index_room(600.0, 144, true) > ten_min);
-        assert!(index_room(600.0, 60, false) < ten_min);
-        assert!(index_room(0.0, 0, false) > 0);
+        assert!(index_room(600.0, 144, 3) > ten_min);
+        assert!(index_room(600.0, 60, 9) > ten_min);
+        assert!(index_room(600.0, 60, 0) < ten_min);
+        assert!(index_room(0.0, 0, 0) > 0);
     }
 }
 
@@ -314,6 +344,10 @@ mod long_clips {
     use std::time::Instant;
 
     use super::{concat_url, index_room, write_clip};
+
+    fn map_all() -> Vec<String> {
+        vec!["-map".into(), "0".into()]
+    }
 
     /// A stand-in for the buffer: `seconds` 1 s fragmented-MP4 segments at
     /// 60 fps, ~13 Mbps (small noisy pictures, quick to make) and 3 AAC
@@ -383,10 +417,10 @@ mod long_clips {
             let piped = concat_url(&names).is_none();
             // The old way, for comparison: a joined copy, then +faststart.
             let old = dir.join(format!("old_{seconds}.mp4"));
-            super::remux_joined(&dir, &names, &old, Some("Test Game")).unwrap();
+            super::remux_joined(&dir, &names, &old, Some("Test Game"), &map_all()).unwrap();
             let new = dir.join(format!("new_{seconds}.mp4"));
             let t = Instant::now();
-            write_clip(&dir, &names, &new, Some("Test Game"), index_room(seconds as f64 + 1.0, 60, true)).unwrap();
+            write_clip(&dir, &names, &new, Some("Test Game"), &map_all(), index_room(seconds as f64 + 1.0, 60, 3)).unwrap();
             let took = t.elapsed();
             let (old_size, new_size) = (std::fs::metadata(&old).unwrap().len(), std::fs::metadata(&new).unwrap().len());
             println!(
@@ -406,14 +440,14 @@ mod long_clips {
         // Too little room: the old way still saves the clip.
         let names: Vec<&str> = std::iter::once("init.mp4").chain(all[5..65].iter().map(String::as_str)).collect();
         let out = dir.join("small_room.mp4");
-        write_clip(&dir, &names, &out, None, 1000).unwrap();
+        write_clip(&dir, &names, &out, None, &map_all(), 1000).unwrap();
         assert!(index_first(&out));
         // A buffer file gone mid-save (deleted by the encoder): an error,
         // never a shorter clip.
         let mut broken: Vec<&str> = std::iter::once("init.mp4").chain(all[5..605].iter().map(String::as_str)).collect();
         broken[300] = "seg_gone.m4s";
         let out = dir.join("broken.mp4");
-        assert!(write_clip(&dir, &broken, &out, None, index_room(601.0, 60, true)).is_err());
+        assert!(write_clip(&dir, &broken, &out, None, &map_all(), index_room(601.0, 60, 3)).is_err());
         assert!(!out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -26,6 +26,18 @@ pub struct Notes {
 /// Newest first. The top entry must be the current version (tested).
 pub const HISTORY: &[Notes] = &[
     Notes {
+        version: "0.8.5",
+        new: &[
+            "New clips keep each app's sound on its own track (Discord, Spotify, the game...). Sound > \"separate tracks\" turns it off.",
+            "Editor: \"Clip audio\" sets the whole clip's sound. \"Advanced sound options\" sets each app and your voice.",
+            "Uploads: a clip's picture stays in the list after you delete the clip.",
+        ],
+        fixed: &[
+            "Quality: the hardware list shows only the encoders your PC can use.",
+            "Sound: Spotify's name no longer shows stray characters.",
+        ],
+    },
+    Notes {
         version: "0.8.4",
         new: &[
             "Clips: rest the mouse on a clip to see a short silent preview of it, right on the card.",

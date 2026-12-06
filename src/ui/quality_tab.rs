@@ -108,13 +108,13 @@ impl QualityTab {
                 ui.end_row();
                 ui.label("Encoders");
                 ui.horizontal_wrapped(|ui| {
-                    for k in EncoderKind::ALL {
-                        let works = hw.encoders.contains(&k);
-                        if works {
-                            ui.label(RichText::new(k.label()).color(ok));
-                        } else {
-                            ui.label(RichText::new(k.label()).color(off).strikethrough()).on_hover_text("Not available on this PC");
-                        }
+                    // Only the ones this PC can use (other vendors' encoders say nothing useful).
+                    let usable: Vec<EncoderKind> = EncoderKind::ALL.into_iter().filter(|k| hw.encoders.contains(k)).collect();
+                    if usable.is_empty() {
+                        ui.label(RichText::new("None found").color(off));
+                    }
+                    for k in usable {
+                        ui.label(RichText::new(k.label()).color(ok));
                     }
                 });
                 ui.end_row();

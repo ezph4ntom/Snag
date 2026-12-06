@@ -190,3 +190,71 @@ impl Client {
 pub fn link(shortcode: &str) -> String {
     format!("https://streamable.com/{shortcode}")
 }
+
+/// `https://streamable.com/abc123` -> `abc123` (letters and digits only).
+pub fn shortcode_of(url: &str) -> Option<&str> {
+    let code = url.strip_prefix("https://streamable.com/")?;
+    (!code.is_empty() && code.len() <= 16 && code.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(code)
+}
+
+/// The picture Streamable shows for a video (a JPEG), from its public video
+/// info: for the Uploads list when the clip itself is gone. Only from
+/// Streamable's own servers over HTTPS, at most 5 MB.
+pub fn picture(shortcode: &str) -> Result<Vec<u8>> {
+    if !shortcode.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        bail!("not a Streamable shortcode");
+    }
+    let agent = http::agent(BROWSER_UA);
+    let mut resp = agent.get(format!("https://api.streamable.com/videos/{shortcode}")).call().context("asking Streamable")?;
+    if resp.status() != 200 {
+        bail!("Streamable answered HTTP {}", resp.status().as_u16());
+    }
+    let text = resp.body_mut().with_config().limit(256 * 1024).read_to_string().context("reading Streamable's answer")?;
+    let info: Value = serde_json::from_str(&text).context("Streamable's answer isn't JSON")?;
+    let url = picture_url(info.get("thumbnail_url").and_then(Value::as_str).unwrap_or_default())
+        .context("no picture for this video")?;
+    let mut resp = agent.get(&url).call().context("downloading the picture")?;
+    if resp.status() != 200 {
+        bail!("the picture download answered HTTP {}", resp.status().as_u16());
+    }
+    resp.body_mut().with_config().limit(5 << 20).read_to_vec().context("reading the picture")
+}
+
+/// Streamable's `//cdn-cf-east.streamable.com/image/x.jpg?...` as an https
+/// address; None unless it's on streamable.com.
+fn picture_url(raw: &str) -> Option<String> {
+    let url = if raw.starts_with("//") { format!("https:{raw}") } else { raw.to_string() };
+    let host = url.strip_prefix("https://")?.split(['/', '?', '#']).next()?;
+    let ok = host == "streamable.com" || host.ends_with(".streamable.com");
+    (ok && !host.contains(['@', ':'])).then_some(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_come_only_from_streamable() {
+        assert_eq!(shortcode_of("https://streamable.com/2dt0o0"), Some("2dt0o0"));
+        assert_eq!(shortcode_of("https://streamable.com/a/b"), None);
+        assert_eq!(shortcode_of("https://litter.catbox.moe/x.mp4"), None);
+        assert_eq!(
+            picture_url("//cdn-cf-east.streamable.com/image/x.jpg?Expires=1").as_deref(),
+            Some("https://cdn-cf-east.streamable.com/image/x.jpg?Expires=1")
+        );
+        assert!(picture_url("http://cdn-cf-east.streamable.com/image/x.jpg").is_none());
+        assert!(picture_url("https://streamable.com.evil.example/x.jpg").is_none());
+        assert!(picture_url("https://evil.example/streamable.com/x.jpg").is_none());
+        assert!(picture_url("https://user@cdn.streamable.com/x.jpg").is_none());
+        assert!(picture_url("").is_none());
+    }
+
+    /// Reads Streamable (`--ignored`): a video's picture downloads.
+    #[test]
+    #[ignore = "needs the network"]
+    fn picture_downloads() {
+        let code = std::env::var("SNAG_TEST_SHORTCODE").expect("SNAG_TEST_SHORTCODE");
+        let bytes = picture(&code).unwrap();
+        assert!(bytes.len() > 1000 && bytes.starts_with(&[0xFF, 0xD8]), "a JPEG: {} bytes", bytes.len());
+    }
+}

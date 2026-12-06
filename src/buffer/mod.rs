@@ -145,6 +145,11 @@ pub struct Session {
     pub waiting: AtomicBool,
     /// Whether this session records an audio track.
     pub audio: bool,
+    /// How many sound tracks the encoder writes (see `audio::track_count`).
+    pub audio_tracks: usize,
+    /// Which app used which app track when (separate tracks), for naming
+    /// the tracks of saved clips and leaving out the unused ones.
+    pub app_tracks: crate::audio::mixer::AppTrackLog,
     start: OnceLock<Instant>,
     /// The same instant as `start`, on the performance-counter clock in
     /// 100 ns units (what audio packet timestamps use).
@@ -233,6 +238,8 @@ impl Recorder {
             monitor: AtomicIsize::new(0),
             waiting: AtomicBool::new(false),
             audio: audio.is_some(),
+            audio_tracks: if audio.is_some() { crate::audio::track_count(cfg.separate_audio) } else { 0 },
+            app_tracks: Default::default(),
             start: OnceLock::new(),
             start_qpc: OnceLock::new(),
             running: AtomicBool::new(true),
@@ -428,7 +435,14 @@ fn pacer_main(
             // audio by the same amount so sound lines up with the picture.
             let delay = source.latency_ticks() as i64 * crate::audio::SAMPLE_RATE as i64 / cfg.fps as i64;
             let (s, stop, separate) = (session.clone(), audio_stop.clone(), cfg.separate_audio);
-            Some(std::thread::Builder::new().name("audio".into()).spawn(move || audio_main(sink, make, &s, &stop, delay, separate))?)
+            // An app track changes hands only once its app has been silent
+            // longer than any clip (see `TrackMixer`).
+            let reuse_after = cfg.buffer_seconds as f64 + 2.0 * cfg.segment_seconds as f64 + 5.0;
+            Some(
+                std::thread::Builder::new()
+                    .name("audio".into())
+                    .spawn(move || audio_main(sink, make, &s, &stop, delay, separate, reuse_after))?,
+            )
         }
         _ => None,
     };
@@ -616,6 +630,7 @@ fn audio_main(
     stop: &AtomicBool,
     delay_frames: i64,
     separate: bool,
+    reuse_after: f64,
 ) {
     // Hand audio over 50 ms behind real time. Audio must never trail the
     // video by ~100 ms or more: ffmpeg would then pause reading video.
@@ -651,7 +666,7 @@ fn audio_main(
         std::thread::sleep(Duration::from_millis(2));
     };
 
-    let mut mix = crate::audio::mixer::TrackMixer::new(preroll, separate);
+    let mut mix = crate::audio::mixer::TrackMixer::new(preroll, separate, reuse_after, session.app_tracks.clone());
     let mut out = Vec::new();
     let mut late_frames: i64 = 0;
     let mut last_late_log = Instant::now();

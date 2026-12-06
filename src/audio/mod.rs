@@ -14,6 +14,7 @@
 //! the same clock as the video frames, which is what keeps them in sync.
 
 pub mod devices;
+pub mod icons;
 pub mod loopback;
 pub mod mixer;
 pub mod process;
@@ -26,7 +27,32 @@ pub const CHANNELS: usize = 2;
 /// Players and websites play the first one, the whole mix; the editor uses
 /// the other two to change or drop your voice afterwards. The names are
 /// written into the file (that's how the editor knows the layout).
+///
+/// Since 0.8.5 one track per app that played sound follows them (named
+/// after the app; see [`APP_TRACKS`]).
 pub const TRACK_NAMES: [&str; 3] = ["All sound", "PC sound", "Microphone"];
+
+/// How many app tracks a buffer records with separate tracks: one each for
+/// the first [`APP_TRACKS`]` - 1` apps that play sound, the last for any
+/// more ([`OTHER_APPS`]). Silent ones cost almost nothing (~0.2 % of a core
+/// each) and are left out of saved clips.
+pub const APP_TRACKS: usize = 6;
+/// The name of the last app track.
+pub const OTHER_APPS: &str = "Other apps";
+
+/// How many sound tracks the encoder writes.
+pub fn track_count(separate: bool) -> usize {
+    if separate { TRACK_NAMES.len() + APP_TRACKS } else { 1 }
+}
+
+/// The app a packet's sound came from.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AppId {
+    /// "spotify.exe" (lowercase; see `devices::exe_key`).
+    pub exe: String,
+    /// "Spotify": what clips and the editor call it.
+    pub name: String,
+}
 
 /// Captured audio: interleaved stereo f32 samples (`samples.len() / 2`
 /// frames), the first of which was played at `qpc_100ns`.
@@ -38,6 +64,18 @@ pub struct AudioPacket {
     pub stream: u32,
     /// From the microphone (else: sound the PC played).
     pub mic: bool,
+    /// The app it came from, for its own track (separate tracks only).
+    pub app: Option<std::sync::Arc<AppId>>,
+    /// Only for the app's own track, not the PC sound: "Whole PC audio"
+    /// records each device (the PC sound) and each app (their tracks).
+    pub extra: bool,
+}
+
+impl AudioPacket {
+    /// Sound the PC played, from one source.
+    pub fn new(qpc_100ns: u64, samples: Vec<f32>) -> AudioPacket {
+        AudioPacket { qpc_100ns, samples, stream: 0, mic: false, app: None, extra: false }
+    }
 }
 
 pub trait AudioSource: Send {
@@ -97,12 +135,7 @@ impl AudioSource for BeepSource {
             };
             samples.extend_from_slice(&[v, v]);
         }
-        out.push(AudioPacket {
-            qpc_100ns: start_100ns + (self.next as i128 * 10_000_000 / rate as i128) as u64,
-            samples,
-            stream: 0,
-            mic: false,
-        });
+        out.push(AudioPacket::new(start_100ns + (self.next as i128 * 10_000_000 / rate as i128) as u64, samples));
         self.next = until;
     }
 }

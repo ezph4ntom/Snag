@@ -285,7 +285,7 @@ pub fn app_display_name(pid: u32) -> Option<String> {
 }
 
 /// The "FileDescription" string from an exe's version resource.
-fn file_description(path: &Path) -> Option<String> {
+pub fn file_description(path: &Path) -> Option<String> {
     use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
     use windows::core::PCWSTR;
     let wide = to_wide(&path.display().to_string());
@@ -310,9 +310,12 @@ fn file_description(path: &Path) -> Option<String> {
         for (lang, cp) in langs {
             let key = to_wide(&format!(r"\StringFileInfo\{lang:04x}{cp:04x}\FileDescription"));
             if VerQueryValueW(data.as_ptr().cast(), PCWSTR(key.as_ptr()), &mut ptr, &mut len).as_bool() && len > 1 {
-                let chars = std::slice::from_raw_parts(ptr.cast::<u16>(), len as usize - 1);
-                let s = String::from_utf16_lossy(chars).trim_end_matches('\0').to_string();
-                if !s.trim().is_empty() {
+                let chars = std::slice::from_raw_parts(ptr.cast::<u16>(), len as usize);
+                // Up to the first NUL: some exes give a length that runs on
+                // into the next entry (Spotify's read "Spotify8\0\0FileV").
+                let chars = chars.split(|&c| c == 0).next().unwrap_or_default();
+                let s = String::from_utf16_lossy(chars).trim().to_string();
+                if !s.is_empty() {
                     return Some(s);
                 }
             }
