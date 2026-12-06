@@ -1374,8 +1374,6 @@ fn sound_options(
     });
     if apps.is_empty() && !old {
         ui.label(dim(shared, "No app had its own track in these clips."));
-    } else if apps.is_empty() {
-        ui.label(dim(shared, "Clips from Snag 0.8.5 on have a track for each app."));
     }
 }
 

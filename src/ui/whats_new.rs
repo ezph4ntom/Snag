@@ -26,6 +26,11 @@ pub struct Notes {
 /// Newest first. The top entry must be the current version (tested).
 pub const HISTORY: &[Notes] = &[
     Notes {
+        version: "0.8.6",
+        new: &[],
+        fixed: &["Editor: \"Advanced sound options\" no longer shows a note about older clips."],
+    },
+    Notes {
         version: "0.8.5",
         new: &[
             "New clips keep each app's sound on its own track (Discord, Spotify, the game...). Sound > \"separate tracks\" turns it off.",
