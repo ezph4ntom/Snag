@@ -2,8 +2,9 @@
 
 Shipped: **Daylight** (`daylight.json`, the default: warm off-white, white
 cards, Ember-red accent), **Graphite** (neutral dark greys, Ember accent),
-**Midnight** (deep navy, cyan accent), **Warm Ink** (warm black, cream text)
-and **OLED** (pure black for OLED screens; outlines and accents stay).
+**Forge** (warm near-black, amber accent, squarer corners), **Onyx** (soft
+charcoal, blue accent) and **Plum Neon** (deep purple, pink accent, rounder
+corners). Your own themes go in this folder too and show up next to them.
 
 Each `*.json` file in this folder is a theme. The file name (without
 `.json`) is the theme's id; `name` is what Settings → Appearance shows.
@@ -49,7 +50,7 @@ dark theme, so this is a complete, valid theme:
 | `timeline_selection` | Kept region between the trim handles (use some transparency) |
 | `playhead` | Trimmer playhead line |
 | `preview` | Behind the live preview and clip thumbnails (keep it dark, even in light themes) |
-| `control` *(optional)* | Small controls: slider rails, checkbox/radio fills, scrollbar handles. Defaults to `widget`. Set it when `widget` is the same as the background (like OLED's pure black), or those parts would disappear; OLED uses the outline color. |
+| `control` *(optional)* | Small controls: slider rails, checkbox/radio fills, scrollbar handles. Defaults to `widget`. Set it when `widget` is the same as the background (a pure black theme, say), or those parts would disappear; the outline color works well there. |
 
 The header logo follows the theme too: the glyph takes `text`, the dot takes `accent`.
 

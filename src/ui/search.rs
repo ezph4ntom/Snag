@@ -144,8 +144,8 @@ pub const ENTRIES: &[Entry] = &[
         hit: Hit::Theme,
         tab: "Settings",
         title: "Theme",
-        keywords: "theme themes appearance look colors colour colours dark mode light mode oled graphite midnight \
-                   daylight warm ink black white",
+        keywords: "theme themes appearance look colors colour colours dark mode light mode graphite onyx forge \
+                   daylight plum neon pink black white",
     },
 ];
 

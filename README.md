@@ -66,10 +66,10 @@ Clips land in `Videos\Snag`. Hotkeys, clip length, folders and everything else a
 
 ## Themes
 
-Daylight is the default. Prefer the dark side? Pick **Graphite**, **Midnight**, **Warm Ink** or **OLED** in **Settings → Appearance**, or [make your own](themes/README.md).
+Daylight is the default. Prefer the dark side? Pick **Graphite**, **Forge**, **Onyx** or **Plum Neon** in **Settings → Appearance**, or [make your own](themes/README.md).
 
 <p align="center">
-  <img src="docs/images/themes-dark.png" width="880" alt="Snag in the Graphite and Midnight themes">
+  <img src="docs/images/themes-dark.png" width="880" alt="Snag in the Forge and Plum Neon themes">
 </p>
 
 ## Questions

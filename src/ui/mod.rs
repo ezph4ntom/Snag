@@ -186,8 +186,8 @@ pub fn run(args: UiArgs) -> Result<()> {
     let open_about = args.tab.as_deref() == Some("about");
     // First window after an update: what's new since the last version seen.
     let whats_new = whats_new::WhatsNew::after_update(&settings.ui.last_seen_version);
-    // Themes were renamed (v0.5): a theme that no longer exists becomes the
-    // default, Daylight.
+    // A theme that no longer exists becomes its successor (0.8.8 dropped
+    // Midnight, OLED and Warm Ink) or the default, Daylight.
     let theme_now = crate::themes::existing_or_default(&settings.theme);
     if theme_now != settings.theme {
         log::info!("theme {:?} doesn't exist any more; using {theme_now}", settings.theme);

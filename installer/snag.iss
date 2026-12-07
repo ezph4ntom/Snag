@@ -236,12 +236,51 @@ begin
   end;
 end;
 
+{ Themes shipped up to 0.8.7 and dropped in 0.8.8. A file is removed only
+  if it is exactly as Snag shipped it (SHA-1 of every released version, as
+  installed with CRLF and with LF); an edited copy is the user's own theme
+  and stays. }
+procedure RemoveRetiredThemes;
+var
+  Name, Path, Hash: String;
+  I: Integer;
+begin
+  for I := 0 to 2 do
+  begin
+    case I of
+      0: Name := 'midnight';
+      1: Name := 'oled';
+    else
+      Name := 'warmink';
+    end;
+    Path := ExpandConstant('{app}\themes\') + Name + '.json';
+    if not FileExists(Path) then
+      continue;
+    Hash := GetSHA1OfFile(Path);
+    if Pos(Hash,
+           '34c875319d3c7e2c4b9c18c57d5dc4eecb879e87 eca8024652014d38b52297cd7bd3ceb3f2087a5e ' +
+           '4e9569db011fd4137ccbe204decf8cbb2545b6ff c06b9b86995187032941395db5a91b47343d8015 ' +
+           '02e365918806e31cdae88d91cd9e8acb80ece023 274d8752db7c74118cd84ee6c048c412f3ebb691 ' +
+           '44fa1c43cc771a9b02dab02613563c8462cd898d f92c08476308defe3b09093a58d2404ceade96f4') > 0 then
+    begin
+      if DeleteFile(Path) then
+        Log('themes: removed the retired ' + Name + '.json')
+      else
+        Log('themes: could not remove ' + Name + '.json');
+    end
+    else
+      Log('themes: kept ' + Name + '.json (edited, so it is the user''s own)');
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Code: Integer;
   Started: Boolean;
   After: String;
 begin
+  if CurStep = ssInstall then
+    RemoveRetiredThemes;
   if (CurStep = ssPostInstall) and WizardIsTaskSelected('ffmpeg') then
   begin
     WizardForm.StatusLabel.Caption := 'Installing ffmpeg with winget (this can take a minute)...';

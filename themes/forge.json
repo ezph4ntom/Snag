@@ -1,0 +1,45 @@
+{
+  "name": "Forge",
+  "dark": true,
+  "colors": {
+    "background": "#121212",
+    "panel": "#171716",
+    "text": "#e6e1d8",
+    "text_dim": "#8f8a80",
+    "accent": "#d97a1e",
+    "accent_text": "#140c04",
+    "widget": "#1e1d1b",
+    "widget_hover": "#272522",
+    "widget_active": "#33302b",
+    "border": "#2a2825",
+    "success": "#6b9e4a",
+    "warning": "#e3b23c",
+    "error": "#d9493a",
+    "timeline": "#1e1d1b",
+    "timeline_selection": "#d97a1e50",
+    "playhead": "#e6e1d8",
+    "control": "#33302b",
+    "preview": "#0b0b0a"
+  },
+  "fonts": {
+    "body": 14.0,
+    "heading": 20.0,
+    "button": 14.0,
+    "small": 12.0,
+    "mono": 13.0,
+    "family": null
+  },
+  "corner_radius": 4.0,
+  "spacing": {
+    "item": [
+      8.0,
+      6.0
+    ],
+    "button_padding": [
+      14.0,
+      7.0
+    ],
+    "window_margin": 14.0,
+    "indent": 18.0
+  }
+}

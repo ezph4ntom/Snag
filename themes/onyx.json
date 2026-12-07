@@ -1,0 +1,45 @@
+{
+  "name": "Onyx",
+  "dark": true,
+  "colors": {
+    "background": "#18181b",
+    "panel": "#1c1c20",
+    "text": "#ececef",
+    "text_dim": "#8e8e96",
+    "accent": "#60a5fa",
+    "accent_text": "#0a1628",
+    "widget": "#232328",
+    "widget_hover": "#2b2b31",
+    "widget_active": "#34343b",
+    "border": "#2c2c32",
+    "success": "#4ade80",
+    "warning": "#fbbf24",
+    "error": "#f87171",
+    "timeline": "#202024",
+    "timeline_selection": "#60a5fa40",
+    "playhead": "#ececef",
+    "control": "#34343b",
+    "preview": "#111113"
+  },
+  "fonts": {
+    "body": 14.0,
+    "heading": 20.0,
+    "button": 14.0,
+    "small": 12.0,
+    "mono": 13.0,
+    "family": null
+  },
+  "corner_radius": 8.0,
+  "spacing": {
+    "item": [
+      8.0,
+      6.0
+    ],
+    "button_padding": [
+      14.0,
+      7.0
+    ],
+    "window_margin": 14.0,
+    "indent": 18.0
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "name": "Plum Neon",
+  "dark": true,
+  "colors": {
+    "background": "#120d16",
+    "panel": "#181020",
+    "text": "#f5e6f2",
+    "text_dim": "#a08aa6",
+    "accent": "#ff4fa3",
+    "accent_text": "#1a0b14",
+    "widget": "#21152b",
+    "widget_hover": "#2c1c3a",
+    "widget_active": "#3a2450",
+    "border": "#33213f",
+    "success": "#7dffc4",
+    "warning": "#ffd36e",
+    "error": "#ff5c7a",
+    "timeline": "#1d1326",
+    "timeline_selection": "#ff4fa350",
+    "playhead": "#c79bff",
+    "control": "#3a2450",
+    "preview": "#09060c"
+  },
+  "fonts": {
+    "body": 14.0,
+    "heading": 20.0,
+    "button": 14.0,
+    "small": 12.0,
+    "mono": 13.0,
+    "family": null
+  },
+  "corner_radius": 12.0,
+  "spacing": {
+    "item": [
+      8.0,
+      6.0
+    ],
+    "button_padding": [
+      14.0,
+      7.0
+    ],
+    "window_margin": 14.0,
+    "indent": 18.0
+  }
+}

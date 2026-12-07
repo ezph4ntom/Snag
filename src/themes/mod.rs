@@ -222,10 +222,27 @@ pub fn load_file(path: &Path) -> Result<Theme> {
 /// The theme new users get (and anyone whose theme file is gone).
 pub const DEFAULT_ID: &str = "daylight";
 
-/// `id` if that theme exists, else the default one (themes were renamed in
-/// v0.5: "dark", "tide"... are gone).
+/// `id` if that theme exists, else the closest shipped one for themes Snag
+/// used to ship, else the default one (themes were renamed in v0.5: "dark",
+/// "tide"... are gone).
 pub fn existing_or_default(id: &str) -> String {
-    if path_of(id).is_file() { id.to_string() } else { DEFAULT_ID.to_string() }
+    if path_of(id).is_file() {
+        return id.to_string();
+    }
+    match successor(id) {
+        Some(next) if path_of(next).is_file() => next.to_string(),
+        _ => DEFAULT_ID.to_string(),
+    }
+}
+
+/// Themes shipped up to 0.8.7 -> the shipped theme closest to each, so
+/// someone who used one of them stays on a dark theme.
+fn successor(id: &str) -> Option<&'static str> {
+    match id {
+        "midnight" | "oled" => Some("onyx"),
+        "warmink" => Some("forge"),
+        _ => None,
+    }
 }
 
 /// Loads a theme by id, falling back to the built-in theme on error.
@@ -384,7 +401,21 @@ mod tests {
                 n += 1;
             }
         }
-        assert!(n >= 3, "ship at least 3 themes");
+        assert_eq!(n, 5, "the five shipped themes");
+    }
+
+    #[test]
+    fn default_and_successors_are_shipped() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("themes");
+        for id in [DEFAULT_ID, "daylight", "forge", "graphite", "onyx", "plum-neon"] {
+            assert!(dir.join(format!("{id}.json")).is_file(), "{id} is shipped");
+        }
+        for old in ["midnight", "oled", "warmink"] {
+            assert!(!dir.join(format!("{old}.json")).exists(), "{old} is retired");
+            let next = successor(old).unwrap();
+            assert!(dir.join(format!("{next}.json")).is_file(), "{old} -> {next} is shipped");
+        }
+        assert_eq!(successor("my-own"), None);
     }
 
     #[test]
