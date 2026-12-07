@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/live-daylight.png" width="880" alt="Snag's Live tab: live preview, sources, sound sliders and the save, screenshot and record buttons">
+  <img src="docs/images/live-graphite.png" width="880" alt="Snag's Live tab: live preview, sources, sound sliders and the save, screenshot and record buttons">
 </p>
 
 ## What it does
