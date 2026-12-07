@@ -223,6 +223,13 @@ The core and UI talk over the UI's stdin/stdout, one JSON message per line
   delivers no audio at all; those stretches are filled with silence so the
   track stays continuous. Audio is delayed by the video's one-frame capture
   latency so sound lines up with the picture.
+* **Which apps** (when not recording the whole PC): the user's last choice
+  per exe (`settings.audio.apps`, kept after the app closes), and ticked
+  for an app never chosen for (`AudioSettings::app_included`; Snag's own
+  window only by hand). The recorder re-checks open apps every 2 s. The
+  Sound tab lists only open apps: one leaves the list as soon as its
+  process exits (`win::running_exe_path`) or a minute after its last
+  sound session, and comes back with the choice it was left with.
 * **Separate tracks** (`settings.audio.separate_tracks`, on by default):
   the mixer keeps the microphone, the PC and each app apart (`TrackMixer`)
   and sends one 18-channel stream; ffmpeg splits it into nine AAC tracks:

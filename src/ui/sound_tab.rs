@@ -3,9 +3,11 @@
 //! * a strip for the microphone (your voice), on in either mode;
 //! * "Whole PC audio": a strip per playback device (the HyperX "Game" and
 //!   "Chat" devices are separate strips, both recorded);
-//! * otherwise a strip per app that is playing audio (or was recently, or
-//!   was ticked before): tick the ones to record. Choices are remembered by
-//!   exe name and applied live, without restarting the replay buffer.
+//! * otherwise a strip per app that is open with sound (playing, or was in
+//!   the last minute): tick the ones to record. A closed app leaves the
+//!   list at once. Choices are remembered by exe name (an app comes back
+//!   ticked or not as it was left; one never seen before is ticked) and
+//!   applied live, without restarting the replay buffer.
 //!
 //! Levels come from Windows' own peak meters (the same ones the volume
 //! mixer shows), read by a background thread only while this tab is open.
@@ -113,8 +115,8 @@ fn monitor_main(out: Arc<Mutex<Snapshot>>, view: Arc<AtomicU8>, ctx: egui::Conte
     }
     let mut outputs: Vec<(Level, Option<IAudioMeterInformation>)> = Vec::new();
     let mut mics: Vec<(Level, Option<IAudioMeterInformation>)> = Vec::new();
-    // exe -> (info, meters of its sessions, last time it had a session)
-    let mut apps: HashMap<String, (AppLevel, Vec<IAudioMeterInformation>, Instant)> = HashMap::new();
+    // exe -> (info, meters of its sessions, last time it had a session, its processes)
+    let mut apps: HashMap<String, (AppLevel, Vec<IAudioMeterInformation>, Instant, Vec<u32>)> = HashMap::new();
     let mut names: HashMap<u32, (String, String, bool)> = HashMap::new(); // pid -> exe, name, game
     let mut last_list: Option<Instant> = None;
     let decay = |old: f32, new: f32| new.max(old * 0.8);
@@ -139,10 +141,16 @@ fn monitor_main(out: Arc<Mutex<Snapshot>>, view: Arc<AtomicU8>, ctx: egui::Conte
             };
             outputs = devices::render_devices().unwrap_or_default().into_iter().map(lv).collect();
             mics = devices::capture_devices().unwrap_or_default().into_iter().map(lv).collect();
-            for (_, meters, _) in apps.values_mut() {
+            for (_, meters, _, _) in apps.values_mut() {
                 meters.clear();
             }
+            // Windows can keep a closed app's session listed for a while:
+            // forget processes that have exited.
+            names.retain(|&pid, (exe, _, _)| crate::win::running_exe_path(pid).is_some_and(|p| devices::exe_key(&p) == *exe));
             for s in devices::sessions() {
+                if !names.contains_key(&s.pid) && crate::win::running_exe_path(s.pid).is_none() {
+                    continue;
+                }
                 let (exe, name, game) = names
                     .entry(s.pid)
                     .or_insert_with(|| match crate::win::process_exe_path(s.pid) {
@@ -154,18 +162,24 @@ fn monitor_main(out: Arc<Mutex<Snapshot>>, view: Arc<AtomicU8>, ctx: egui::Conte
                     continue;
                 }
                 let e = apps.entry(exe.clone()).or_insert_with(|| {
-                    (AppLevel { exe, name, game, ..Default::default() }, Vec::new(), Instant::now())
+                    (AppLevel { exe, name, game, ..Default::default() }, Vec::new(), Instant::now(), Vec::new())
                 });
                 e.2 = Instant::now();
                 if s.active {
                     e.0.playing = true;
                 }
                 e.1.extend(s.meter);
+                if !e.3.contains(&s.pid) {
+                    e.3.push(s.pid);
+                }
             }
-            // Apps that stopped a minute ago drop off the list (unless ticked;
-            // the tab adds those back from settings).
-            apps.retain(|_, (_, _, seen)| seen.elapsed() < Duration::from_secs(60));
-            for (a, meters, _) in apps.values_mut() {
+            // An app leaves the list as soon as it's closed, or a minute
+            // after its last sound session.
+            apps.retain(|_, (_, _, seen, pids)| {
+                pids.retain(|pid| names.contains_key(pid));
+                !pids.is_empty() && seen.elapsed() < Duration::from_secs(60)
+            });
+            for (a, meters, _, _) in apps.values_mut() {
                 if meters.is_empty() {
                     a.playing = false;
                 }
@@ -177,7 +191,7 @@ fn monitor_main(out: Arc<Mutex<Snapshot>>, view: Arc<AtomicU8>, ctx: egui::Conte
         }
         snap.outputs = outputs.iter().map(|(l, _)| l.clone()).collect();
         snap.mics = mics.iter().map(|(l, _)| l.clone()).collect();
-        for (a, meters, _) in apps.values_mut() {
+        for (a, meters, _, _) in apps.values_mut() {
             let p = meters.iter().map(devices::peak).fold(0.0f32, f32::max);
             a.peak = decay(a.peak, p);
             if p > 0.001 {
@@ -281,28 +295,22 @@ impl SoundTab {
             }
             return rows;
         }
-        let mut apps: Vec<AppLevel> = snap.apps.clone();
-        for c in &a.apps {
-            if c.include && !apps.iter().any(|l| l.exe == c.exe) {
-                apps.push(AppLevel { exe: c.exe.clone(), name: c.name.clone(), ..Default::default() });
-            }
-        }
+        // Only open apps: a closed one is listed again (with the choice it
+        // was left with) when it comes back.
+        let mut apps: Vec<&AppLevel> = snap.apps.iter().collect();
         apps.sort_by_key(|x| (!x.playing, !x.game, x.name.to_lowercase()));
         for app in apps {
-            let choice = a.apps.iter().find(|c| c.exe == app.exe);
-            let running = snap.apps.iter().any(|s| s.exe == app.exe);
             rows.push(Row {
-                kind: match (app.game, app.playing, running) {
-                    (true, ..) => "Game",
-                    (_, true, _) => "Playing",
-                    (_, _, true) => "Quiet",
-                    _ => "Not running",
+                kind: match (app.game, app.playing) {
+                    (true, _) => "Game",
+                    (_, true) => "Playing",
+                    _ => "Quiet",
                 },
                 id: RowId::App(app.exe.clone()),
                 name: app.name.clone(),
                 peak: app.peak,
-                include: choice.is_some_and(|c| c.include),
-                volume: choice.map(|c| c.volume).unwrap_or(1.0),
+                include: a.app_included(&app.exe),
+                volume: a.app_volume(&app.exe),
             });
         }
         rows
@@ -521,5 +529,73 @@ fn meter(ui: &mut egui::Ui, theme: &crate::themes::Theme, peak: f32, on: bool, w
         let color = if level > 0.92 { c.error.0 } else if level > 0.75 { c.warning.0 } else { c.success.0 };
         let fill = Rect::from_min_max(rect.min, pos2(rect.left() + rect.width() * level, rect.bottom()));
         p.rect_filled(fill, 3.0, if on { color } else { color.gamma_multiply(0.35) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(exe: &str, name: &str, game: bool) -> AppLevel {
+        AppLevel { exe: exe.into(), name: name.into(), game, playing: true, peak: 0.0 }
+    }
+
+    fn app_rows(snap: &Snapshot, a: &AudioSettings) -> Vec<(String, &'static str, bool, f32)> {
+        SoundTab::rows_for(snap, a)
+    }
+
+    impl SoundTab {
+        fn rows_for(snap: &Snapshot, a: &AudioSettings) -> Vec<(String, &'static str, bool, f32)> {
+            Self::rows(snap, a)
+                .into_iter()
+                .filter_map(|r| match r.id {
+                    RowId::App(exe) => Some((exe, r.kind, r.include, r.volume)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    fn apps_mode() -> AudioSettings {
+        AudioSettings { whole_pc: false, ..Default::default() }
+    }
+
+    #[test]
+    fn a_closed_app_is_not_listed() {
+        let mut a = apps_mode();
+        a.apps.push(AudioAppChoice { exe: "deadlock.exe".into(), name: "deadlock".into(), include: true, volume: 1.0 });
+        let snap = Snapshot { apps: vec![open("discord.exe", "Discord", false)], ..Default::default() };
+        let rows = app_rows(&snap, &a);
+        assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["discord.exe"]);
+        // Still remembered for when it comes back.
+        assert!(a.app_included("deadlock.exe"));
+    }
+
+    #[test]
+    fn a_new_app_is_ticked() {
+        let a = apps_mode();
+        let snap = Snapshot { apps: vec![open("spotify.exe", "Spotify", false), open("deadlock.exe", "deadlock", true)], ..Default::default() };
+        let rows = app_rows(&snap, &a);
+        assert!(rows.iter().all(|r| r.2), "{rows:?}");
+        assert_eq!(rows.iter().find(|r| r.0 == "deadlock.exe").map(|r| r.1), Some("Game"));
+        // Snag's own window stays off unless ticked by hand.
+        assert!(!a.app_included("snag.exe"));
+    }
+
+    #[test]
+    fn an_app_comes_back_as_it_was_left() {
+        let mut a = apps_mode();
+        let discord = Snapshot { apps: vec![open("discord.exe", "Discord", false)], ..Default::default() };
+        // Untick it (and turn it down), then close it: it leaves the list.
+        let row = SoundTab::rows(&discord, &a).into_iter().find(|r| r.id == RowId::App("discord.exe".into())).unwrap();
+        assert!(row.include);
+        SoundTab::apply(&mut a, &row, false, 0.4);
+        assert!(app_rows(&Snapshot::default(), &a).is_empty());
+        // Reopened: unticked at 40 %, and the recorder agrees.
+        assert_eq!(app_rows(&discord, &a), [("discord.exe".to_string(), "Playing", false, 0.4)]);
+        assert!(!a.app_included("discord.exe"));
+        // Ticked again and closed: comes back ticked.
+        SoundTab::apply(&mut a, &row, true, 0.4);
+        assert!(app_rows(&discord, &a)[0].2);
     }
 }

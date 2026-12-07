@@ -213,23 +213,24 @@ impl MixSource {
             }
             return (out, None);
         }
-        let ticked: HashMap<String, f32> =
-            s.apps.iter().filter(|a| a.include).map(|a| (a.exe.to_ascii_lowercase(), a.volume)).collect();
-        if ticked.is_empty() {
-            return (out, Some("No apps are ticked, so no app sound is recorded.".into()));
-        }
-        // Sessions of ticked apps (playing or just open).
+        // Sessions of ticked apps (playing or just open). An app the user
+        // never chose for counts as ticked (`AudioSettings::app_included`).
         let mut pids: Vec<(u32, Arc<super::AppId>, f32, String)> = Vec::new(); // pid, app, gain, device
+        let mut open_apps = 0;
         for sess in devices::sessions() {
             if pids.iter().any(|p| p.0 == sess.pid) {
                 continue;
             }
             let Some(path) = crate::win::process_exe_path(sess.pid) else { continue };
             let key = devices::exe_key(&path);
-            if let Some(&gain) = ticked.get(&key) {
+            open_apps += 1;
+            if s.app_included(&key) {
                 self.app_of_key.insert(format!("pid:{}", sess.pid), key.clone());
-                pids.push((sess.pid, self.app_id(&path), gain, sess.device_id.clone()));
+                pids.push((sess.pid, self.app_id(&path), s.app_volume(&key), sess.device_id.clone()));
             }
+        }
+        if pids.is_empty() && open_apps > 0 {
+            return (out, Some("No open app is ticked, so no app sound is recorded.".into()));
         }
         if self.per_app_ok != Some(false) {
             // A process inside another captured process's tree is already

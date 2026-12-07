@@ -26,6 +26,11 @@ pub struct Notes {
 /// Newest first. The top entry must be the current version (tested).
 pub const HISTORY: &[Notes] = &[
     Notes {
+        version: "0.8.7",
+        new: &["Sound: a new app that plays sound is ticked (recorded) right away. Apps you unticked stay unticked."],
+        fixed: &["Sound: a closed app or game leaves the list instead of staying ticked."],
+    },
+    Notes {
         version: "0.8.6",
         new: &[],
         fixed: &["Editor: \"Advanced sound options\" no longer shows a note about older clips."],

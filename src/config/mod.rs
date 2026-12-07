@@ -293,6 +293,26 @@ impl AudioSettings {
             || self.bitrate_kbps != other.bitrate_kbps
             || self.separate_tracks != other.separate_tracks
     }
+
+    /// The user's last choice for the app `exe` (lower-case), if they made one.
+    pub fn app_choice(&self, exe: &str) -> Option<&AudioAppChoice> {
+        self.apps.iter().find(|c| c.exe.eq_ignore_ascii_case(exe))
+    }
+
+    /// Whether the app `exe` is recorded (when not recording the whole PC):
+    /// the user's last choice, and ticked for an app they never chose for.
+    /// Snag's own window only when ticked by hand.
+    pub fn app_included(&self, exe: &str) -> bool {
+        match self.app_choice(exe) {
+            Some(c) => c.include,
+            None => !exe.eq_ignore_ascii_case("snag.exe"),
+        }
+    }
+
+    /// The app's volume (1.0 until the user changes it).
+    pub fn app_volume(&self, exe: &str) -> f32 {
+        self.app_choice(exe).map(|c| c.volume).unwrap_or(1.0)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

@@ -246,6 +246,23 @@ pub fn process_exe_path(pid: u32) -> Option<std::path::PathBuf> {
     }
 }
 
+/// The exe of `pid` while that process is still running (checked by its
+/// exit code too, in case an exited process stays queryable while someone,
+/// e.g. a launcher, holds a handle to it).
+pub fn running_exe_path(pid: u32) -> Option<std::path::PathBuf> {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: handle opened and closed here.
+    let running = unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return None };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code).is_ok();
+        let _ = CloseHandle(h);
+        ok && code == STILL_ACTIVE.0 as u32
+    };
+    if running { process_exe_path(pid) } else { None }
+}
+
 /// `game.exe` for a process id.
 pub fn process_exe_name(pid: u32) -> Option<String> {
     process_exe_path(pid).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -586,5 +603,21 @@ mod wheel_tests {
         let n = super::wheel_scroll_lines();
         assert!((1..=10).contains(&n), "{n}");
         println!("wheel scrolls {n} lines per notch");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exited_process_is_not_running() {
+        assert!(running_exe_path(std::process::id()).is_some(), "this process runs");
+        let mut child = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        let pid = child.id();
+        // Our handle keeps the exited process object alive: it must still count as gone.
+        child.wait().unwrap();
+        assert!(running_exe_path(pid).is_none());
+        drop(child);
     }
 }
