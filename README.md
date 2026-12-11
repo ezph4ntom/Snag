@@ -41,7 +41,7 @@
 
 **Share with a link.** Press **Upload** on a clip and the link is copied for you. Connect your Streamable account for links that last, or skip it and get a temporary Litterbox link.
 
-**Edit in seconds.** A built-in clip editor with sound and a timeline that shows what's where: trim, split and cut parts out, join clips together in any order, and save one clip or each piece, with <kbd>Ctrl</kbd>+<kbd>Z</kbd> when a cut goes wrong. Cut losslessly in an instant, or frame-exact. Edited clips keep their original date.
+**Edit in seconds.** A built-in clip editor with sound and a timeline that shows what's where: trim, split and cut parts out, join clips together in any order, and save one clip or each piece, with <kbd>Ctrl</kbd>+<kbd>Z</kbd> when a cut goes wrong. Watch the result full screen before you save. Cut losslessly in an instant, or frame-exact. Edited clips keep their original date.
 
 **Any key you like.** Any key or mouse button works as a hotkey, and it works inside games.
 

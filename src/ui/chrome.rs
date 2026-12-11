@@ -28,6 +28,14 @@ static MAX_BTN: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI3
 static MAX_HOVER: AtomicBool = AtomicBool::new(false);
 static MAX_PRESSED: AtomicBool = AtomicBool::new(false);
 static CTX: OnceLock<egui::Context> = OnceLock::new();
+/// The window is full screen (the clip editor's player): no resize edges and
+/// no maximize button.
+static FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+/// Tells the window hook the window went full screen (or back).
+pub fn set_fullscreen(on: bool) {
+    FULLSCREEN.store(on, Ordering::Relaxed);
+}
 
 mod hit {
     pub const MAXBUTTON: usize = 9;
@@ -104,6 +112,7 @@ unsafe extern "system" fn subclass_proc(
     // Windows on the window's thread.
     unsafe {
         match msg {
+            WM_NCHITTEST if FULLSCREEN.load(Ordering::Relaxed) => {}
             WM_NCHITTEST => {
                 let x = (lp.0 & 0xFFFF) as i16 as i32;
                 let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;

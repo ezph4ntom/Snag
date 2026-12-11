@@ -925,6 +925,20 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         use crate::config::TabDock;
         let ctx = ui.ctx().clone();
+        // The editor's full-screen player: just the video, nothing else.
+        // (Left as soon as the editor isn't what's showing, or the window
+        // needs to ask something before closing.)
+        if self.trimmer.is_fullscreen() {
+            let editor_showing = self.tab == Tab::Clips && self.trimmer.is_open() && self.search.trim().is_empty();
+            if editor_showing && !self.confirm_close {
+                egui::CentralPanel::default_margins()
+                    .frame(egui::Frame::new().fill(Color32::BLACK))
+                    .show(ui, |ui| self.trimmer.fullscreen_ui(ui, &mut self.shared));
+                self.flush_outbox();
+                return;
+            }
+            self.trimmer.leave_fullscreen(&ctx);
+        }
         let colors = self.shared.theme.colors.clone();
         let panel = colors.panel.0;
         let margin = egui::Margin::symmetric(8, 6);

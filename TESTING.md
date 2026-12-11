@@ -45,6 +45,7 @@ key or combination (Esc cancels).
 - [ ] Clips include your voice (microphone) and Discord, even if Discord uses a different output device
 - [ ] Sound tab: untick "Whole PC audio", tick only some apps, and check the next clip has only those
 - [ ] Trimmer: pressing Play also plays the clip's sound
+- [ ] Trimmer: the full-screen button (or F) fills the screen with the clip; the controls hide while it plays and come back when you move the mouse; Esc goes back
 - [ ] Trimmer: "Mute voice" on a clip you talk in, save it: your voice is gone, the game's sound isn't
 - [ ] Trimmer: on a new clip with Discord or Spotify playing, "Advanced sound options" lists each app (with its icon); turn one app down, save it: only that app is quieter
 - [ ] Uploads: delete a clip you uploaded to Streamable: its card in the Uploads list keeps its picture

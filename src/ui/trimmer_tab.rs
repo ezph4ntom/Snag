@@ -10,7 +10,14 @@
 //! Keyboard: Space play/pause · ←/→ one frame · Shift+←/→ one second ·
 //! I / O set start / end at the playhead · S split · Delete remove the
 //! piece · Home / End jump to the piece's start / end · Ctrl+Z undo ·
-//! Ctrl+Y (or Ctrl+Shift+Z) redo.
+//! Ctrl+Y (or Ctrl+Shift+Z) redo · F full screen.
+//!
+//! Full screen (the button in the video's corner, F, or a double-click on
+//! the video): the window covers the screen with just the video and a
+//! player bar (seek bar over the whole edit, play, time, volume, exit) that
+//! fades out while playing and the mouse is still. There: Space play/pause
+//! · ←/→ 5 s · ↑/↓ volume · M mute · Home back to the start · Esc, F or a
+//! double-click to leave. A click on the video plays/pauses.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -226,6 +233,19 @@ impl Loaded {
         &self.pieces[self.sel]
     }
 
+    /// Decodes at the size that suits a preview area of `area` points.
+    fn fit_to(&mut self, area: egui::Vec2, ppp: f32) {
+        self.area_px = (area.x * ppp, area.y * ppp);
+        let fit = self.fit_size();
+        if fit != self.size {
+            // Window resized past a step: decode at the new size.
+            self.size = fit;
+            self.decoder = None;
+            self.cache.clear();
+            self.shown = None;
+        }
+    }
+
     /// The decode size for this clip in the current preview area.
     fn fit_size(&self) -> (u32, u32) {
         let full = preview_size(self.probe.width, self.probe.height);
@@ -369,7 +389,24 @@ pub struct TrimmerTab {
     save_w: f32,
     /// They shared the selection's row last frame.
     save_inline: bool,
+    /// Full screen is on (see `fullscreen_ui`).
+    full: Option<Full>,
 }
+
+/// The full-screen player's state.
+struct Full {
+    /// Where the mouse was and when it last moved (the controls show for a
+    /// while after).
+    pointer: Option<Pos2>,
+    moved: Instant,
+    /// Dragging the seek bar: whether it was playing before (it resumes).
+    resume: Option<bool>,
+    /// The volume before M / the speaker muted it.
+    unmuted: f32,
+}
+
+/// The player bar hides this long after the mouse stops (while playing).
+const CONTROLS_FOR: Duration = Duration::from_millis(2500);
 
 fn fmt_time(t: f64) -> String {
     // Rounded first, or 599.9999 s would read "09:60.000".
@@ -432,6 +469,238 @@ impl TrimmerTab {
             controls_h: 300.0,
             save_w: 620.0,
             save_inline: false,
+            full: None,
+        }
+    }
+
+    /// The full-screen player is on.
+    pub fn is_fullscreen(&self) -> bool {
+        self.full.is_some()
+    }
+
+    fn enter_fullscreen(&mut self, ctx: &egui::Context) {
+        if self.full.is_none() && self.loaded.is_some() {
+            self.full = Some(Full { pointer: None, moved: Instant::now(), resume: None, unmuted: 1.0 });
+            window_fullscreen(ctx, true);
+        }
+    }
+
+    /// Back to the editor (the window as it was).
+    pub fn leave_fullscreen(&mut self, ctx: &egui::Context) {
+        if self.full.take().is_some() {
+            window_fullscreen(ctx, false);
+        }
+    }
+
+    /// The full-screen player: the whole window is the video, with a player
+    /// bar over its bottom while the mouse moves or it's paused.
+    pub fn fullscreen_ui(&mut self, ui: &mut egui::Ui, shared: &mut Shared) {
+        let ctx = ui.ctx().clone();
+        if self.loaded.is_none() || self.full.is_none() {
+            self.leave_fullscreen(&ctx);
+            return;
+        }
+        let mode = self.mode();
+        let exporting_overwrite = self.export.as_ref().is_some_and(|e| e.overwrite);
+        let accent = shared.theme.colors.accent.0;
+        let l = self.loaded.as_mut().expect("checked above");
+        let full = self.full.as_mut().expect("checked above");
+        let rect = ui.max_rect();
+        let id = ui.scope_id().with("full");
+
+        // ---- keys -------------------------------------------------------------
+        let mut exit = false;
+        let mut volume = shared.settings.trimmer.preview_volume;
+        let (now, total) = edit_time(l, mode);
+        let keys = ctx.input(|i| {
+            if i.modifiers.command || i.modifiers.alt {
+                return false;
+            }
+            let mut any = true;
+            if i.key_pressed(Key::Escape) || i.key_pressed(Key::F) {
+                exit = true;
+            } else if i.key_pressed(Key::Space) {
+                toggle_play(l, mode);
+            } else if i.key_pressed(Key::ArrowLeft) {
+                seek_edit(l, mode, now - 5.0);
+            } else if i.key_pressed(Key::ArrowRight) {
+                seek_edit(l, mode, (now + 5.0).min(total));
+            } else if i.key_pressed(Key::Home) {
+                seek_edit(l, mode, 0.0);
+            } else if i.key_pressed(Key::ArrowUp) {
+                volume = ((volume + 0.1) * 10.0).round() / 10.0;
+            } else if i.key_pressed(Key::ArrowDown) {
+                volume = ((volume - 0.1) * 10.0).round() / 10.0;
+            } else if i.key_pressed(Key::M) {
+                volume = if volume > 0.0 { full.unmuted = volume; 0.0 } else { full.unmuted.max(0.1) };
+            } else {
+                any = false;
+            }
+            any
+        });
+
+        // The mouse moving (or a key) brings the controls back.
+        let pointer = ctx.input(|i| i.pointer.latest_pos());
+        if keys || pointer != full.pointer || ctx.input(|i| i.pointer.any_down()) {
+            full.pointer = pointer;
+            full.moved = Instant::now();
+        }
+
+        // ---- the video ----------------------------------------------------------
+        l.fit_to(rect.size(), ctx.pixels_per_point());
+        if !exporting_overwrite {
+            pump(&ctx, l, mode);
+        }
+        let painter = ui.painter().clone();
+        painter.rect_filled(rect, 0.0, Color32::BLACK);
+        let (w, h) = (l.size.0 as f32, l.size.1 as f32);
+        let scale = (rect.width() / w).min(rect.height() / h);
+        let img_rect = Rect::from_center_size(rect.center(), vec2(w * scale, h * scale));
+        if let Some(tex) = &l.texture {
+            painter.image(tex.id(), img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        } else {
+            ui.put(Rect::from_center_size(rect.center(), vec2(32.0, 32.0)), egui::Spinner::new().color(Color32::WHITE));
+        }
+        // The player bar shows while paused, while the mouse moves or is over it.
+        const BAR_H: f32 = 96.0;
+        let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - BAR_H), rect.right_bottom());
+        let over_bar = pointer.is_some_and(|p| bar.contains(p));
+        let show = l.playing.is_none() || full.resume.is_some() || over_bar || full.moved.elapsed() < CONTROLS_FOR;
+        // A click on the video plays/pauses; a double-click leaves full screen.
+        let video_area = if show { Rect::from_min_max(rect.min, pos2(rect.right(), bar.top())) } else { rect };
+        let video = ui.interact(video_area, id.with("video"), Sense::click());
+        if video.double_clicked() {
+            exit = true;
+        } else if video.clicked() {
+            toggle_play(l, mode);
+        }
+
+        // ---- the player bar -------------------------------------------------------
+        if show {
+            if l.playing.is_none() {
+                // Nothing else redraws a paused player: hide on time.
+                ctx.request_repaint_after(CONTROLS_FOR);
+            }
+            let white = Color32::from_white_alpha(240);
+            let soft = Color32::from_white_alpha(170);
+            // Shades so white text reads over any picture.
+            shade(&painter, Rect::from_min_max(pos2(rect.left(), rect.bottom() - 150.0), rect.right_bottom()), false);
+            shade(&painter, Rect::from_min_max(rect.left_top(), pos2(rect.right(), rect.top() + 80.0)), true);
+            let name = l.probe.path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let font = egui::FontId::proportional(15.0);
+            let galley = super::widgets::one_line(&painter, name, font.clone(), soft, rect.width() - 48.0);
+            painter.galley(rect.left_top() + vec2(24.0, 20.0), galley, soft);
+
+            // Seek bar: the whole edit, every piece in order.
+            let track = Rect::from_min_max(pos2(rect.left() + 24.0, rect.bottom() - 62.0), pos2(rect.right() - 24.0, rect.bottom() - 58.0));
+            let seek = ui.interact(track.expand2(vec2(6.0, 9.0)), id.with("seek"), Sense::click_and_drag());
+            let at = |x: f32| ((x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * total;
+            if seek.is_pointer_button_down_on() || seek.dragged() {
+                if full.resume.is_none() {
+                    full.resume = Some(l.playing.is_some());
+                    l.playing = None;
+                }
+                if let Some(p) = seek.interact_pointer_pos() {
+                    seek_edit(l, mode, at(p.x));
+                }
+            } else if let Some(resume) = full.resume.take() {
+                if let Some(p) = seek.interact_pointer_pos().filter(|_| seek.clicked()) {
+                    seek_edit(l, mode, at(p.x));
+                }
+                if resume {
+                    toggle_play(l, mode);
+                }
+            }
+            let (now, total) = edit_time(l, mode);
+            let active = seek.hovered() || full.resume.is_some();
+            let track = if active { track.expand2(vec2(0.0, 1.5)) } else { track };
+            painter.rect_filled(track, 3.0, Color32::from_white_alpha(70));
+            let x_of = |t: f64| track.left() + track.width() * (t / total.max(1e-6)).clamp(0.0, 1.0) as f32;
+            let x = x_of(now);
+            painter.rect_filled(Rect::from_min_max(track.min, pos2(x, track.bottom())), 3.0, accent);
+            // Where one piece ends and the next starts.
+            let mut t = 0.0;
+            for p in &l.pieces[..l.pieces.len() - 1] {
+                t += p.seconds(mode);
+                let bx = x_of(t);
+                painter.line_segment([pos2(bx, track.top() - 1.0), pos2(bx, track.bottom() + 1.0)], Stroke::new(2.0, Color32::from_black_alpha(200)));
+            }
+            if active {
+                painter.circle_filled(pos2(x, track.center().y), 7.0, Color32::WHITE);
+                // The time under the mouse, above the bar.
+                if let Some(p) = seek.hover_pos().filter(|_| full.resume.is_none()) {
+                    let text = fmt_player(at(p.x), total);
+                    let g = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), white);
+                    let tip = Rect::from_center_size(pos2(p.x.clamp(track.left() + 30.0, track.right() - 30.0), track.top() - 22.0), g.size() + vec2(14.0, 8.0));
+                    painter.rect_filled(tip, 5.0, Color32::from_black_alpha(200));
+                    painter.galley(tip.min + vec2(7.0, 4.0), g, white);
+                }
+            }
+            seek.on_hover_cursor(CursorIcon::PointingHand);
+
+            // Buttons and the time under it.
+            let row_y = rect.bottom() - 28.0;
+            let play_btn = Rect::from_center_size(pos2(rect.left() + 40.0, row_y), vec2(36.0, 36.0));
+            let play = ui.interact(play_btn, id.with("play"), Sense::click());
+            let playing = l.playing.is_some();
+            play.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, if playing { "Pause" } else { "Play" }));
+            round_hover(&painter, &play, play_btn);
+            if playing { icon_pause(&painter, play_btn.shrink(11.0), white) } else { icon_play(&painter, play_btn.shrink(10.0), white) }
+            if play.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Space").clicked() {
+                toggle_play(l, mode);
+            }
+            let mut x = play_btn.right() + 10.0;
+            let time = painter.layout_no_wrap(format!("{} / {}", fmt_player(now, total), fmt_player(total, total)), egui::FontId::monospace(14.0), white);
+            painter.galley(pos2(x, row_y - time.size().y / 2.0), time.clone(), white);
+            x += time.size().x;
+            if l.pieces.len() > 1 {
+                let g = painter.layout_no_wrap(format!("Piece {} of {}", l.sel + 1, l.pieces.len()), font.clone(), soft);
+                x += 16.0;
+                painter.galley(pos2(x, row_y - g.size().y / 2.0), g.clone(), soft);
+                x += g.size().x;
+            }
+            if l.probe.audio_tracks > 0 {
+                let spk = Rect::from_center_size(pos2(x + 34.0, row_y), vec2(34.0, 34.0));
+                let s = ui.interact(spk, id.with("mute"), Sense::click());
+                s.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Mute"));
+                round_hover(&painter, &s, spk);
+                icon_speaker(&painter, spk.shrink(9.0), white, volume <= 0.0);
+                if s.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Mute (M) · volume: ↑ / ↓").clicked() {
+                    volume = if volume > 0.0 { full.unmuted = volume; 0.0 } else { full.unmuted.max(0.1) };
+                }
+                // A thin volume slider.
+                let vt = Rect::from_min_size(pos2(spk.right() + 4.0, row_y - 2.0), vec2(90.0, 4.0));
+                let v = ui.interact(vt.expand2(vec2(6.0, 10.0)), id.with("volume"), Sense::click_and_drag());
+                if let Some(p) = v.interact_pointer_pos().filter(|_| v.is_pointer_button_down_on() || v.dragged() || v.clicked()) {
+                    volume = (((p.x - vt.left()) / vt.width()).clamp(0.0, 1.0) * 20.0).round() / 20.0;
+                }
+                painter.rect_filled(vt, 2.0, Color32::from_white_alpha(70));
+                let vx = vt.left() + vt.width() * volume.clamp(0.0, 1.0);
+                painter.rect_filled(Rect::from_min_max(vt.min, pos2(vx, vt.bottom())), 2.0, white);
+                painter.circle_filled(pos2(vx, vt.center().y), if v.hovered() || v.dragged() { 6.0 } else { 5.0 }, Color32::WHITE);
+                v.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("Preview volume {} %", (volume * 100.0).round()));
+            }
+            let out_btn = Rect::from_center_size(pos2(rect.right() - 40.0, row_y), vec2(36.0, 36.0));
+            let out = ui.interact(out_btn, id.with("exit"), Sense::click());
+            out.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Exit full screen"));
+            round_hover(&painter, &out, out_btn);
+            icon_collapse(&painter, out_btn.shrink(7.0), white);
+            if out.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Exit full screen (Esc)").clicked() {
+                exit = true;
+            }
+        } else if l.playing.is_some() {
+            // Watching: no controls, no mouse pointer.
+            ctx.set_cursor_icon(CursorIcon::None);
+        }
+
+        let volume = volume.clamp(0.0, 1.0);
+        if volume != shared.settings.trimmer.preview_volume {
+            shared.settings.trimmer.preview_volume = volume;
+            shared.mark_dirty();
+        }
+        sync_audio(l, volume);
+        if exit {
+            self.leave_fullscreen(&ctx);
         }
     }
 
@@ -624,16 +893,7 @@ impl TrimmerTab {
         let avail = ui.available_size();
         let short = avail.y < 470.0;
         let area = vec2(avail.x, (avail.y - self.controls_h).max(if short { 60.0 } else { 80.0 }));
-        let ppp = ctx.pixels_per_point();
-        l.area_px = (area.x * ppp, area.y * ppp);
-        let fit = l.fit_size();
-        if fit != l.size {
-            // Window resized past a step: decode at the new size.
-            l.size = fit;
-            l.decoder = None;
-            l.cache.clear();
-            l.shown = None;
-        }
+        l.fit_to(area, ctx.pixels_per_point());
         if !exporting_overwrite {
             pump(&ctx, l, mode);
         }
@@ -651,6 +911,26 @@ impl TrimmerTab {
             ui.painter().image(tex.id(), img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         } else {
             ui.put(img_rect, egui::Spinner::new());
+        }
+        // Full screen: a double-click on the video, F, or the button in its
+        // bottom-right corner (clearer while the mouse is over the video).
+        let video = ui.interact(img_rect, ui.scope_id().with("video"), Sense::click());
+        let mut go_full = video.double_clicked();
+        if !typing && !dialog_open && ctx.input(|i| i.key_pressed(Key::F) && !i.modifiers.command) {
+            go_full = true;
+        }
+        const FULL_BTN: f32 = 30.0;
+        if img_rect.width() > 4.0 * FULL_BTN && img_rect.height() > 2.5 * FULL_BTN {
+            let btn = Rect::from_min_size(img_rect.right_bottom() - vec2(FULL_BTN + 8.0, FULL_BTN + 8.0), vec2(FULL_BTN, FULL_BTN));
+            let r = ui.interact(btn, ui.scope_id().with("full-screen"), Sense::click());
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Full screen"));
+            let near = r.hovered() || video.hovered();
+            let p = ui.painter();
+            p.rect_filled(btn, 7.0, Color32::from_black_alpha(if r.hovered() { 210 } else if near { 150 } else { 95 }));
+            icon_expand(p, btn.shrink(8.5), Color32::from_white_alpha(if near { 255 } else { 190 }));
+            if r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Full screen (F, or double-click the video)").clicked() {
+                go_full = true;
+            }
         }
 
         // ---- transport -------------------------------------------------------
@@ -911,6 +1191,9 @@ impl TrimmerTab {
         }
         if let Some(s) = save {
             self.start_export(s, shared);
+        }
+        if go_full {
+            self.enter_fullscreen(&ctx);
         }
     }
 
@@ -1234,6 +1517,132 @@ fn pump(ctx: &egui::Context, l: &mut Loaded, mode: TrimMode) {
     }
     if l.shown != Some(want) {
         ctx.request_repaint_after(Duration::from_millis(4));
+    }
+}
+
+/// Puts the window in (or out of) full screen.
+fn window_fullscreen(ctx: &egui::Context, on: bool) {
+    super::chrome::set_fullscreen(on);
+    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+}
+
+/// Where the playhead is in the whole edit (the pieces one after another)
+/// and how long the edit is, in seconds.
+fn edit_time(l: &Loaded, mode: TrimMode) -> (f64, f64) {
+    let total: f64 = l.pieces.iter().map(|p| p.seconds(mode)).sum();
+    let before: f64 = l.pieces[..l.sel].iter().map(|p| p.seconds(mode)).sum();
+    let p = l.piece();
+    let first = p.first(mode);
+    let inside = p.probe.time_of(l.playhead.clamp(first, p.end)) - p.probe.time_of(first);
+    (before + inside.clamp(0.0, p.seconds(mode)), total)
+}
+
+/// Moves the playhead to `t` seconds into the whole edit (selecting the
+/// piece there); playback goes on from there if it was playing.
+fn seek_edit(l: &mut Loaded, mode: TrimMode, t: f64) {
+    let playing = l.playing.is_some();
+    let mut t = t.max(0.0);
+    let last = l.pieces.len() - 1;
+    let mut i = 0;
+    while i < last && t >= l.pieces[i].seconds(mode) {
+        t -= l.pieces[i].seconds(mode);
+        i += 1;
+    }
+    if i != l.sel {
+        l.select(i, mode);
+    }
+    let p = l.piece();
+    let first = p.first(mode);
+    let frame = p.probe.frame_at(p.probe.time_of(first) + t).clamp(first, p.end);
+    l.playhead = frame;
+    l.playing = playing.then(|| (Instant::now(), frame));
+}
+
+/// "0:07" (or "1:02:07" in an edit of an hour or more: `total`), a player's
+/// clock: whole seconds, rounded down.
+fn fmt_player(t: f64, total: f64) -> String {
+    let s = t.max(0.0).floor() as u64;
+    if total >= 3600.0 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+/// A dark fade over the picture, so white controls read on any frame:
+/// darkest at the bottom (or at the top, `top`).
+fn shade(painter: &egui::Painter, rect: Rect, top: bool) {
+    let (a, b) = if top { (Color32::from_black_alpha(150), Color32::TRANSPARENT) } else { (Color32::TRANSPARENT, Color32::from_black_alpha(190)) };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), a);
+    mesh.colored_vertex(rect.right_top(), a);
+    mesh.colored_vertex(rect.left_bottom(), b);
+    mesh.colored_vertex(rect.right_bottom(), b);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// A soft round highlight behind a player button under the mouse.
+fn round_hover(painter: &egui::Painter, resp: &egui::Response, rect: Rect) {
+    if resp.hovered() {
+        painter.circle_filled(rect.center(), rect.width() / 2.0, Color32::from_white_alpha(if resp.is_pointer_button_down_on() { 50 } else { 30 }));
+    }
+}
+
+/// Four corners pointing out: "full screen".
+fn icon_expand(p: &egui::Painter, r: Rect, color: Color32) {
+    let s = Stroke::new(2.0, color);
+    let k = r.width() * 0.36;
+    for (c, dx, dy) in [(r.left_top(), 1.0, 1.0), (r.right_top(), -1.0, 1.0), (r.left_bottom(), 1.0, -1.0), (r.right_bottom(), -1.0, -1.0)] {
+        p.line(vec![c + vec2(0.0, k * dy), c, c + vec2(k * dx, 0.0)], s);
+    }
+}
+
+/// Four corners pointing in: "leave full screen".
+fn icon_collapse(p: &egui::Painter, r: Rect, color: Color32) {
+    let s = Stroke::new(2.0, color);
+    // The elbows a third of the way in (a clear gap in the middle), the arms
+    // stopping short of the edges.
+    let (k, arm) = (r.width() * 0.34, r.width() * 0.24);
+    for (c, dx, dy) in [(r.left_top(), 1.0, 1.0), (r.right_top(), -1.0, 1.0), (r.left_bottom(), 1.0, -1.0), (r.right_bottom(), -1.0, -1.0)] {
+        let elbow = c + vec2(k * dx, k * dy);
+        p.line(vec![elbow - vec2(arm * dx, 0.0), elbow, elbow - vec2(0.0, arm * dy)], s);
+    }
+}
+
+fn icon_play(p: &egui::Painter, r: Rect, color: Color32) {
+    let h = r.height();
+    let x = r.center().x - h * 0.35;
+    p.add(egui::Shape::convex_polygon(vec![pos2(x, r.top()), pos2(x + h * 0.85, r.center().y), pos2(x, r.bottom())], color, Stroke::NONE));
+}
+
+fn icon_pause(p: &egui::Painter, r: Rect, color: Color32) {
+    let w = r.width() * 0.3;
+    p.rect_filled(Rect::from_min_size(r.left_top() + vec2(r.width() * 0.1, 0.0), vec2(w, r.height())), 1.5, color);
+    p.rect_filled(Rect::from_min_size(pos2(r.right() - r.width() * 0.1 - w, r.top()), vec2(w, r.height())), 1.5, color);
+}
+
+/// A speaker with sound waves, or crossed out when `muted`.
+fn icon_speaker(p: &egui::Painter, r: Rect, color: Color32, muted: bool) {
+    let (h, c) = (r.height(), r.center());
+    let x0 = r.left();
+    p.add(egui::Shape::convex_polygon(
+        vec![pos2(x0, c.y - h * 0.18), pos2(x0 + h * 0.25, c.y - h * 0.18), pos2(x0 + h * 0.55, c.y - h * 0.48), pos2(x0 + h * 0.55, c.y + h * 0.48), pos2(x0 + h * 0.25, c.y + h * 0.18), pos2(x0, c.y + h * 0.18)],
+        color,
+        Stroke::NONE,
+    ));
+    let s = Stroke::new(1.8, color);
+    let cx = x0 + h * 0.62;
+    if muted {
+        let m = pos2(cx + h * 0.22, c.y);
+        let d = h * 0.17;
+        p.line_segment([m + vec2(-d, -d), m + vec2(d, d)], s);
+        p.line_segment([m + vec2(-d, d), m + vec2(d, -d)], s);
+    } else {
+        for rad in [h * 0.22, h * 0.42] {
+            let pts = (0..=8).map(|i| {
+                let a = (-50.0 + i as f32 * 12.5_f32).to_radians();
+                pos2(cx + rad * a.cos(), c.y + rad * a.sin())
+            });
+            p.line(pts.collect(), s);
+        }
     }
 }
 
@@ -1948,5 +2357,44 @@ mod tests {
         assert_eq!(fmt_length(12.0), "12.0 s");
         assert_eq!(fmt_clock(59.97), "1:00.0");
         assert_eq!(fmt_clock(2.8), "0:02.8");
+    }
+
+    #[test]
+    fn the_full_screen_seek_bar_spans_every_piece() {
+        let mode = TrimMode::Precise;
+        let mut l = Loaded::new(clip("a.mp4", 600));
+        let b = clip("b.mp4", 300);
+        // 1 s of a, 1 s from the middle of a, then all 5 s of b: 7 s.
+        l.pieces = vec![
+            Piece { probe: l.probe.clone(), start: 0, end: 59 },
+            Piece { probe: l.probe.clone(), start: 300, end: 359 },
+            Piece::whole(b.clone()),
+        ];
+        l.select(1, mode);
+        l.playhead = 330;
+        let (now, total) = edit_time(&l, mode);
+        assert!((total - 7.0).abs() < 1e-9 && (now - 1.5).abs() < 1e-9, "{now} / {total}");
+        // Seeking lands in the right piece, at the right frame.
+        seek_edit(&mut l, mode, 0.5);
+        assert_eq!((l.sel, l.playhead), (0, 30));
+        seek_edit(&mut l, mode, 4.0);
+        assert!(Arc::ptr_eq(&l.probe, &b));
+        assert_eq!((l.sel, l.playhead), (2, 120));
+        // Before the start or past the end: the first or last frame.
+        seek_edit(&mut l, mode, -3.0);
+        assert_eq!((l.sel, l.playhead), (0, 0));
+        seek_edit(&mut l, mode, 99.0);
+        assert_eq!((l.sel, l.playhead), (2, 299));
+        // A playhead outside its piece counts as the piece's edge.
+        l.select(1, mode);
+        l.playhead = 10;
+        assert!((edit_time(&l, mode).0 - 1.0).abs() < 1e-9);
+        // Playing goes on from where it seeks to; paused stays paused.
+        assert!(l.playing.is_none());
+        l.playing = Some((Instant::now(), 0));
+        seek_edit(&mut l, mode, 2.0);
+        assert_eq!(l.playing.map(|(_, f)| f), Some(l.playhead));
+        assert_eq!(fmt_player(65.9, 120.0), "1:05");
+        assert_eq!(fmt_player(3725.0, 4000.0), "1:02:05");
     }
 }
