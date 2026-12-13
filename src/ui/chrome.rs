@@ -255,6 +255,29 @@ pub fn title_bar(
         }
     }
 
+    caption_buttons(ui, colors, rect, maximized);
+}
+
+/// The title bar of a view that has the whole window (the clip editor): a
+/// drag handle with the window's buttons at the right; `content` draws in
+/// the rest (`Rect`), its widgets on top of the drag handle.
+pub fn bare_title_bar(ui: &mut egui::Ui, colors: &crate::themes::Colors, content: impl FnOnce(&mut egui::Ui, Rect)) {
+    let ctx = ui.ctx().clone();
+    let rect = ui.max_rect();
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    let bar = ui.interact(rect, egui::Id::unique("titlebar"), Sense::click_and_drag());
+    if bar.double_clicked() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    } else if bar.drag_started_by(egui::PointerButton::Primary) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    content(ui, Rect::from_min_max(rect.min, pos2(rect.right() - 3.0 * BUTTON_W, rect.bottom())));
+    caption_buttons(ui, colors, rect, maximized);
+}
+
+/// Minimize, maximize and close at the right of the title bar `rect`.
+fn caption_buttons(ui: &mut egui::Ui, colors: &crate::themes::Colors, rect: Rect, maximized: bool) {
+    let ctx = ui.ctx().clone();
     // Caption buttons, right to left.
     let ppp = ctx.pixels_per_point();
     let mut right = rect.right();

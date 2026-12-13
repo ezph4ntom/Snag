@@ -1,23 +1,34 @@
-//! Clips tab: the clip editor. Preview, a timeline with draggable start/end
-//! handles, frame stepping, and pieces: an edit starts as the whole clip you
-//! opened; Split cuts the selected piece at the playhead, Remove drops a
-//! piece (split twice and remove the middle to cut a part out), "Add clip"
-//! puts another clip after the others, and the arrows change the order.
-//! Play runs through the pieces in order. Saving writes one clip with every
-//! piece, or each piece as its own file (fast/lossless or precise: see
-//! `trimmer`).
+//! The clip editor (opened from the Clips tab; it takes the whole window).
+//! Its title bar: "Library" (back), the clip's name (click to rename the
+//! file) and the two save buttons, always in the same place: Save as new +
+//! Overwrite for one piece, Save individual + Save in one clip for several.
+//! Under the video: the time, play, skip back / forward, the preview's
+//! volume, full screen. Then the tools (undo, redo, split, start here, end
+//! here, remove, the pieces, Fast | Precise, Add clip), the time marks (click
+//! or drag there to move the playhead), the clip's pictures with the
+//! selected piece's two handles (drag them to trim: the video follows), and
+//! a row per sound track with its volume in the saved clip and a picture of
+//! its sound.
+//!
+//! An edit starts as the whole clip you opened; Split cuts the selected
+//! piece at the playhead, Remove drops a piece (split twice and remove the
+//! middle to cut a part out), "Add clip" puts another clip after the others,
+//! and the arrows beside the pieces change the order. Play runs through the
+//! pieces in order. Saving writes one clip with every piece, or each piece as
+//! its own file (fast/lossless or precise: see `trimmer`).
 //!
 //! Keyboard: Space play/pause · ←/→ one frame · Shift+←/→ one second ·
 //! I / O set start / end at the playhead · S split · Delete remove the
 //! piece · Home / End jump to the piece's start / end · Ctrl+Z undo ·
-//! Ctrl+Y (or Ctrl+Shift+Z) redo · F full screen.
+//! Ctrl+Y (or Ctrl+Shift+Z) redo · F full screen. A click on the video
+//! plays or pauses; a double-click goes full screen.
 //!
-//! Full screen (the button in the video's corner, F, or a double-click on
-//! the video): the window covers the screen with just the video and a
-//! player bar (seek bar over the whole edit, play, time, volume, exit) that
-//! fades out while playing and the mouse is still. There: Space play/pause
-//! · ←/→ 5 s · ↑/↓ volume · M mute · Home back to the start · Esc, F or a
-//! double-click to leave. A click on the video plays/pauses.
+//! Full screen (the button under the video, F, or a double-click on the
+//! video): the window covers the screen with just the video and a player
+//! bar (seek bar over the whole edit, play, time, volume, exit) that fades
+//! out while playing and the mouse is still. There: Space play/pause · ←/→
+//! 5 s · ↑/↓ volume · M mute · Home back to the start · Esc, F, the mouse's
+//! back button or a double-click to leave. A click on the video plays/pauses.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -31,9 +42,11 @@ use eframe::egui::{self, Color32, CursorIcon, Key, Pos2, Rect, RichText, Sense, 
 use super::library_tab::LibraryTab;
 use super::{Shared, dim};
 use crate::config::Settings;
+use crate::themes::{Colors, Theme};
 use crate::trimmer::audio::AudioPlayer;
 use crate::trimmer::filmstrip::Filmstrip;
 use crate::trimmer::player::{Decoder, Frame, decode_size, preview_size};
+use crate::trimmer::waves::Waves;
 use crate::trimmer::{ClipProbe, EditJob, Mix, Output, Piece, TrimJob, TrimMode, export, fast_join_problem, probe, trim};
 
 /// Memory for recently decoded preview frames (kept for instant stepping
@@ -78,11 +91,11 @@ fn same_pieces(a: &[Piece], b: &[Piece]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(&x.probe, &y.probe) && x.start == y.start && x.end == y.end)
 }
 
+/// A trim handle being dragged.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Drag {
     Start,
     End,
-    Playhead,
 }
 
 struct Loaded {
@@ -111,13 +124,14 @@ struct Loaded {
     /// How loud the clip's sound, each app and the voice are in the saved
     /// clip.
     mix: Mix,
-    /// "Advanced sound options" is open.
-    sound_open: bool,
-    /// App icons for the sound options, by app name (None: none saved).
-    icons: std::collections::HashMap<String, Option<TextureHandle>>,
     /// Timeline pictures, the most recently shown clip last.
     strips: Vec<Strip>,
+    /// Pictures of each clip's sound tracks (clips with separate tracks).
+    waves: Vec<(Arc<ClipProbe>, Waves)>,
     drag: Option<Drag>,
+    /// The time marks are pressed: whether it was playing before (it goes
+    /// on when they're let go).
+    scrub_resume: Option<bool>,
     /// The edit before a handle drag started (undone as one step).
     drag_before: Option<Snapshot>,
     /// Ctrl+Z / Ctrl+Y.
@@ -146,10 +160,10 @@ impl Loaded {
             playing: None,
             audio: None,
             mix: Mix::default(),
-            sound_open: false,
-            icons: Default::default(),
             strips: Vec::new(),
+            waves: Vec::new(),
             drag: None,
+            scrub_resume: None,
             drag_before: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -205,9 +219,86 @@ impl Loaded {
         self.playhead = s.playhead.min(self.probe.frame_count().saturating_sub(1));
     }
 
-    /// Starts the shown clip's timeline pictures, or picks up the ones that
-    /// have arrived.
-    fn update_strip(&mut self, ctx: &egui::Context) {
+    /// Lets go of the clips' files (all of them, or `path`'s): the preview's
+    /// decoder and sound, and the pictures still being read (they start
+    /// again when needed). `wait`: until their ffmpegs have closed the files.
+    fn release(&mut self, path: Option<&std::path::Path>, wait: bool) {
+        let hit = |p: &ClipProbe| path.is_none_or(|x| p.path == x);
+        if hit(&self.probe) {
+            self.decoder = None;
+            self.audio = None;
+            self.cache.clear();
+        }
+        let mut i = 0;
+        while i < self.strips.len() {
+            let s = &mut self.strips[i];
+            if hit(&s.probe) && s.film.running() {
+                if wait {
+                    s.film.stop_and_wait();
+                }
+                self.strips.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let mut i = 0;
+        while i < self.waves.len() {
+            let (p, w) = &mut self.waves[i];
+            if hit(p) && w.running() {
+                if wait {
+                    w.stop_and_wait();
+                }
+                self.waves.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// The clip at `from` is now at `to` (renamed): the edit, its undo
+    /// steps and its pictures follow it.
+    fn repath(&mut self, from: &std::path::Path, to: &std::path::Path) {
+        let mut map: Vec<(Arc<ClipProbe>, Arc<ClipProbe>)> = Vec::new();
+        let mut swap = |a: &mut Arc<ClipProbe>| {
+            if a.path != from {
+                return;
+            }
+            if let Some((_, new)) = map.iter().find(|(old, _)| Arc::ptr_eq(old, a)) {
+                *a = new.clone();
+                return;
+            }
+            let new = Arc::new(ClipProbe { path: to.to_path_buf(), ..(**a).clone() });
+            map.push((a.clone(), new.clone()));
+            *a = new;
+        };
+        swap(&mut self.probe);
+        for p in &mut self.pieces {
+            swap(&mut p.probe);
+        }
+        let saved = self.undo.iter_mut().chain(self.redo.iter_mut()).chain(self.drag_before.iter_mut());
+        for s in saved {
+            for p in &mut s.pieces {
+                swap(&mut p.probe);
+            }
+        }
+        for s in &mut self.strips {
+            swap(&mut s.probe);
+        }
+        for (p, _) in &mut self.waves {
+            swap(p);
+        }
+    }
+
+    /// Starts the shown clip's timeline pictures (and, for clips with
+    /// separate tracks, its sound pictures), or picks up what has arrived.
+    fn update_pictures(&mut self, ctx: &egui::Context) {
+        if self.probe.separate_audio && !self.waves.iter().any(|(p, _)| Arc::ptr_eq(p, &self.probe)) {
+            let wake = ctx.clone();
+            self.waves.push((self.probe.clone(), Waves::start(self.probe.clone(), move || wake.request_repaint())));
+            if self.waves.len() > MAX_STRIPS {
+                self.waves.remove(0);
+            }
+        }
         match self.strips.iter().position(|s| Arc::ptr_eq(&s.probe, &self.probe)) {
             Some(i) if i + 1 == self.strips.len() => {}
             Some(i) => self.strips[i..].rotate_left(1),
@@ -373,6 +464,48 @@ struct Picker {
 
 type Probing = (PathBuf, Receiver<Result<ClipProbe, String>>);
 
+/// What the editor asks the window to do.
+pub enum Event {
+    /// Back to the library (the "Library" button).
+    Back,
+    /// Rename the clip at `.0` to `.1` (a name without the extension). The
+    /// editor has let go of the file already.
+    Rename(PathBuf, String),
+}
+
+/// A line in the top bar after saving (it fades out), or what went wrong.
+struct Note {
+    text: String,
+    error: bool,
+    /// The saved file, for "Show in folder".
+    path: Option<PathBuf>,
+    at: Instant,
+}
+
+impl Note {
+    fn new(text: String, error: bool, path: Option<PathBuf>) -> Note {
+        Note { text, error, path, at: Instant::now() }
+    }
+
+    fn lasts(&self) -> Duration {
+        Duration::from_secs(if self.error { 10 } else { 5 })
+    }
+
+    /// How visible it is now: 1, fading to 0 over its last half second.
+    fn alpha(&self) -> f32 {
+        ((self.lasts().as_secs_f32() - self.at.elapsed().as_secs_f32()) / 0.5).clamp(0.0, 1.0)
+    }
+}
+
+/// Renaming the clip in the top bar.
+struct Renaming {
+    path: PathBuf,
+    /// The name typed so far (no extension).
+    text: String,
+    /// The text box got the keyboard already.
+    focused: bool,
+}
+
 pub struct TrimmerTab {
     loaded: Option<Loaded>,
     loading: Option<Probing>,
@@ -381,17 +514,24 @@ pub struct TrimmerTab {
     picker: Option<Picker>,
     precise: bool,
     export: Option<Export>,
-    message: Option<(String, bool, Option<PathBuf>)>,
+    /// After saving (or a failure), in the top bar; a clip that couldn't
+    /// be opened, in the middle.
+    note: Option<Note>,
     confirm_overwrite: bool,
-    /// Height the controls under the preview took last frame.
-    controls_h: f32,
-    /// Width the Mode + save buttons took last frame, all on one row.
-    save_w: f32,
-    /// They shared the selection's row last frame.
-    save_inline: bool,
     /// Full screen is on (see `fullscreen_ui`).
     full: Option<Full>,
+    /// Left for the library or another tab: paused, its files let go of,
+    /// kept for the mouse's forward button (or opening the clip again).
+    parked: bool,
+    renaming: Option<Renaming>,
+    /// The preview volume before the speaker muted it.
+    unmuted: f32,
+    /// App icons for the sound rows, by app name (None: none saved).
+    icons: Icons,
 }
+
+/// An app's icon and the color it's mostly (None: a gray icon).
+type Icons = std::collections::HashMap<String, Option<(TextureHandle, Option<Color32>)>>;
 
 /// The full-screen player's state.
 struct Full {
@@ -401,8 +541,6 @@ struct Full {
     moved: Instant,
     /// Dragging the seek bar: whether it was playing before (it resumes).
     resume: Option<bool>,
-    /// The volume before M / the speaker muted it.
-    unmuted: f32,
 }
 
 /// The player bar hides this long after the mouse stops (while playing).
@@ -464,12 +602,13 @@ impl TrimmerTab {
             picker: None,
             precise: settings.trimmer.precise_by_default,
             export: None,
-            message: None,
+            note: None,
             confirm_overwrite: false,
-            controls_h: 300.0,
-            save_w: 620.0,
-            save_inline: false,
             full: None,
+            parked: false,
+            renaming: None,
+            unmuted: 1.0,
+            icons: Icons::new(),
         }
     }
 
@@ -480,7 +619,7 @@ impl TrimmerTab {
 
     fn enter_fullscreen(&mut self, ctx: &egui::Context) {
         if self.full.is_none() && self.loaded.is_some() {
-            self.full = Some(Full { pointer: None, moved: Instant::now(), resume: None, unmuted: 1.0 });
+            self.full = Some(Full { pointer: None, moved: Instant::now(), resume: None });
             window_fullscreen(ctx, true);
         }
     }
@@ -532,7 +671,7 @@ impl TrimmerTab {
             } else if i.key_pressed(Key::ArrowDown) {
                 volume = ((volume - 0.1) * 10.0).round() / 10.0;
             } else if i.key_pressed(Key::M) {
-                volume = if volume > 0.0 { full.unmuted = volume; 0.0 } else { full.unmuted.max(0.1) };
+                volume = if volume > 0.0 { self.unmuted = volume; 0.0 } else { self.unmuted.max(0.1) };
             } else {
                 any = false;
             }
@@ -666,7 +805,7 @@ impl TrimmerTab {
                 round_hover(&painter, &s, spk);
                 icon_speaker(&painter, spk.shrink(9.0), white, volume <= 0.0);
                 if s.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Mute (M) · volume: ↑ / ↓").clicked() {
-                    volume = if volume > 0.0 { full.unmuted = volume; 0.0 } else { full.unmuted.max(0.1) };
+                    volume = if volume > 0.0 { self.unmuted = volume; 0.0 } else { self.unmuted.max(0.1) };
                 }
                 // A thin volume slider.
                 let vt = Rect::from_min_size(pos2(spk.right() + 4.0, row_y - 2.0), vec2(90.0, 4.0));
@@ -709,8 +848,17 @@ impl TrimmerTab {
     }
 
     /// Starts loading a clip (ffprobe runs on a worker thread). Replaces the
-    /// edit that's open.
+    /// edit that's open, except the one left a moment ago for this same
+    /// clip: that one comes back as it was.
     pub fn load(&mut self, path: PathBuf) {
+        if self.parked && self.loaded.as_ref().is_some_and(|l| l.pieces[0].probe.path == path) && self.unpark() {
+            return;
+        }
+        self.parked = false;
+        self.renaming = None;
+        self.confirm_overwrite = false;
+        self.note = None;
+        self.loaded = None; // not shown while the new one opens
         self.loading = Some(probe_in_background(path));
     }
 
@@ -738,10 +886,13 @@ impl TrimmerTab {
                 match result {
                     Ok(p) if p.frame_count() > 0 => {
                         self.loaded = Some(Loaded::new(Arc::new(p)));
-                        self.message = None;
+                        // A "Saved" note stays (Overwrite opens the new file).
+                        if self.note.as_ref().is_some_and(|n| n.error) {
+                            self.note = None;
+                        }
                     }
-                    Ok(_) => self.message = Some((format!("{} has no frames", path.display()), true, None)),
-                    Err(e) => self.message = Some((format!("Can't open {}: {e}", path.display()), true, None)),
+                    Ok(_) => self.note = Some(Note::new(format!("{} has no frames", path.display()), true, None)),
+                    Err(e) => self.note = Some(Note::new(format!("Can't open {}: {e}", path.display()), true, None)),
                 }
                 self.loading = None;
             }
@@ -756,10 +907,9 @@ impl TrimmerTab {
                             l.pieces.push(Piece::whole(Arc::new(p)));
                             l.select(l.pieces.len() - 1, mode);
                         });
-                        self.message = None;
                     }
-                    (Ok(_), _) => self.message = Some((format!("{} has no frames", path.display()), true, None)),
-                    (Err(e), _) => self.message = Some((format!("Can't add {}: {e}", path.display()), true, None)),
+                    (Ok(_), _) => self.note = Some(Note::new(format!("{} has no frames", path.display()), true, None)),
+                    (Err(e), _) => self.note = Some(Note::new(format!("Can't add {}: {e}", path.display()), true, None)),
                 }
                 self.adding = None;
             }
@@ -769,6 +919,11 @@ impl TrimmerTab {
                 l.decoder = None;
                 l.cache.clear();
                 l.cache.shrink_to_fit();
+            }
+            // Notes over an open clip go away on time (a clip that couldn't
+            // be opened keeps saying so).
+            if self.note.as_ref().is_some_and(|n| n.at.elapsed() > n.lasts()) {
+                self.note = None;
             }
         }
         if let Some(ex) = &mut self.export {
@@ -782,20 +937,21 @@ impl TrimmerTab {
             if let Some(r) = done {
                 let overwrite = ex.overwrite;
                 self.export = None;
-                match r {
+                self.note = Some(match r {
                     Ok(paths) => {
                         let first = paths.first().cloned();
                         let text = match paths.as_slice() {
-                            [one] => format!("Saved {}", one.file_name().unwrap_or_default().to_string_lossy()),
+                            [one] => format!("Saved as {}", one.file_name().unwrap_or_default().to_string_lossy()),
                             many => format!("Saved {} files", many.len()),
                         };
-                        self.message = Some((text, false, first.clone()));
-                        if let (true, Some(path)) = (overwrite && self.loaded.is_some(), first) {
-                            self.load(path);
+                        if let (true, Some(path)) = (overwrite && self.loaded.is_some(), first.clone()) {
+                            self.loading = Some(probe_in_background(path));
                         }
+                        Note::new(text, false, first)
                     }
-                    Err(e) => self.message = Some((format!("Export failed: {e}"), true, None)),
-                }
+                    Err(e) if e.ends_with("cancelled") => Note::new("Saving cancelled".into(), false, None),
+                    Err(e) => Note::new(format!("Couldn't save: {e}"), true, None),
+                });
             }
         }
     }
@@ -805,14 +961,68 @@ impl TrimmerTab {
         self.picker.is_some()
     }
 
-    /// A clip is open (or opening) in the editor.
+    /// A clip is open (or opening) in the editor, maybe left for now.
     pub fn is_open(&self) -> bool {
         self.loaded.is_some() || self.loading.is_some()
     }
 
+    /// The editor is what the Clips tab shows (not left for the library).
+    pub fn showing(&self) -> bool {
+        !self.parked && self.is_open()
+    }
+
+    /// Leaves the editor for the library or another tab: playback pauses,
+    /// the clips' files are let go of (so the library can delete or rename
+    /// them), and the edit stays for the mouse's forward button.
+    pub fn park(&mut self) {
+        match self.loaded.as_mut() {
+            Some(l) => {
+                l.playing = None;
+                l.release(None, false);
+                self.parked = true;
+            }
+            None => self.loading = None,
+        }
+        self.adding = None;
+        self.picker = None;
+        self.renaming = None;
+        self.confirm_overwrite = false;
+    }
+
+    /// Stops playback (the window left the editor for another tab).
+    pub fn pause(&mut self) {
+        if let Some(l) = self.loaded.as_mut() {
+            l.playing = None;
+            l.scrub_resume = None;
+            l.audio = None;
+        }
+    }
+
+    /// Back to the edit left before. False (and the edit closed) when one
+    /// of its clips is gone (deleted or renamed in the meantime).
+    pub fn unpark(&mut self) -> bool {
+        let Some(l) = &self.loaded else { return false };
+        if l.paths().iter().all(|p| p.exists()) {
+            self.parked = false;
+            true
+        } else {
+            self.close();
+            false
+        }
+    }
+
+    /// An edit was left and can be gone back to.
+    pub fn has_parked(&self) -> bool {
+        self.parked && self.loaded.is_some()
+    }
+
     /// Files the editor is using (open, opening, being added or exported).
+    /// A parked edit holds none of them open.
     pub fn files_in_use(&self) -> Vec<PathBuf> {
-        let mut out = self.loaded.as_ref().map(|l| l.paths()).unwrap_or_default();
+        let mut out = match (&self.loaded, self.parked) {
+            (Some(l), false) => l.paths(),
+            _ => Vec::new(),
+        };
         out.extend(self.loading.as_ref().map(|(p, _)| p.clone()));
         out.extend(self.adding.as_ref().map(|(p, _)| p.clone()));
         if let Some(e) = &self.export {
@@ -821,55 +1031,273 @@ impl TrimmerTab {
         out
     }
 
-    /// Back to the library: closes the edit (and its decoder).
+    /// Closes the edit (and its decoder).
     pub fn close(&mut self) {
         self.loaded = None;
         self.loading = None;
         self.adding = None;
         self.picker = None;
-        self.message = None;
+        self.note = None;
+        self.parked = false;
+        self.renaming = None;
+        self.confirm_overwrite = false;
     }
 
-    /// The editor; returns true when "back to the library" was pressed.
-    pub fn ui(&mut self, ui: &mut egui::Ui, shared: &mut Shared, library: &LibraryTab) -> bool {
-        if self.loading.is_some() || self.adding.is_some() || self.export.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(30));
-        }
-        let mut back = false;
-        ui.horizontal(|ui| {
-            let b = egui::Button::new("\u{2039}  Library").corner_radius(egui::CornerRadius::same(14)).min_size(vec2(0.0, 28.0));
-            if ui.add(b).on_hover_text("Back to all clips").clicked() {
-                back = true;
-            }
-            let name_of = |p: &PathBuf| p.file_name().unwrap_or_default().to_string_lossy().to_string();
-            let title = match (&self.loaded, &self.loading) {
-                (Some(l), _) => {
-                    let paths = l.paths();
-                    match paths.len() {
-                        1 => name_of(&paths[0]),
-                        2 => format!("{} + 1 more clip", name_of(&paths[0])),
-                        n => format!("{} + {} more clips", name_of(&paths[0]), n - 1),
-                    }
+    /// A rename the editor asked for (`Event::Rename`) is done: everything
+    /// follows the clip to its new name. Or it failed: say why.
+    pub fn renamed(&mut self, from: &std::path::Path, result: Result<PathBuf, String>) {
+        match result {
+            Ok(to) => {
+                if let Some(l) = self.loaded.as_mut() {
+                    l.repath(from, &to);
                 }
-                (None, Some((p, _))) => name_of(p),
-                _ => String::new(),
-            };
-            if !title.is_empty() {
-                ui.add_space(6.0);
-                ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
+            }
+            Err(e) => self.note = Some(Note::new(format!("Couldn't rename: {e}"), true, None)),
+        }
+    }
+
+    /// The editor's title bar, left of the window's buttons: "Library", the
+    /// clip's name (click it to rename the file) and the two save buttons,
+    /// which make way for the progress, the result or "Overwrite original?".
+    pub fn top_bar(&mut self, ui: &mut egui::Ui, rect: Rect, shared: &mut Shared) -> Option<Event> {
+        let theme = shared.theme.clone();
+        let mut event = None;
+        let left_slot = Rect::from_min_max(pos2(rect.left() + 12.0, rect.top()), pos2(rect.center().x, rect.bottom()));
+        let left = overlay(ui, left_slot, false, "editor-top-left", |ui| {
+            let b = button(ui, &theme, "Library", Look::Plain, Some(&icon_back), true);
+            if b.on_hover_text("Back to all your clips (mouse back button)").clicked() {
+                event = Some(Event::Back);
             }
         });
-        ui.add_space(8.0);
+        let right_slot = Rect::from_min_max(pos2(left.right() + 16.0, rect.top()), pos2(rect.right() - 8.0, rect.bottom()));
+        let mut save = None;
+        let right = overlay(ui, right_slot, true, "editor-top-right", |ui| save = self.save_buttons(ui, &theme));
+        let right_left = if right.width() > 1.0 { right.left() } else { right_slot.right() };
+        let mid = Rect::from_min_max(pos2(left.right() + 16.0, rect.top()), pos2((right_left - 16.0).max(left.right() + 16.0), rect.bottom()));
+        if let Some(e) = self.title(ui, mid, &theme) {
+            event = Some(e);
+        }
+        if let Some(s) = save {
+            self.start_export(s, shared);
+        }
+        event
+    }
+
+    /// The save buttons (right to left), or what's happening instead.
+    fn save_buttons(&mut self, ui: &mut egui::Ui, theme: &Theme) -> Option<Save> {
+        let c = &theme.colors;
+        if let Some(ex) = &self.export {
+            if button(ui, theme, "Cancel", Look::Plain, None, true).on_hover_text("Stop saving").clicked() {
+                ex.cancel.store(true, Ordering::Relaxed);
+            }
+            ui.label(RichText::new(format!("{:.0}%", ex.progress * 100.0)).color(c.text_dim.0));
+            let (r, resp) = ui.allocate_exact_size(vec2(170.0, 6.0), Sense::hover());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, "Saving"));
+            ui.painter().rect_filled(r, 3.0, rail_color(c));
+            let done = Rect::from_min_size(r.min, vec2(r.width() * ex.progress.clamp(0.0, 1.0), r.height()));
+            ui.painter().rect_filled(done, 3.0, c.accent.0);
+            return None;
+        }
+        let l = self.loaded.as_ref()?;
+        if self.confirm_overwrite {
+            let name = l.probe.path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let mut save = None;
+            let tip = format!("{name} is replaced by this version. This can't be undone.");
+            if button(ui, theme, "Overwrite", Look::Primary, None, true).on_hover_text(tip).clicked() {
+                self.confirm_overwrite = false;
+                save = Some(Save::Overwrite);
+            }
+            if button(ui, theme, "Cancel", Look::Plain, None, true).on_hover_text("Esc").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.confirm_overwrite = false;
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("Overwrite original?").strong());
+            return save;
+        }
+        if let Some(n) = self.note.as_ref().filter(|n| n.alpha() > 0.0) {
+            ui.multiply_opacity(n.alpha());
+            if let Some(p) = &n.path {
+                if button(ui, theme, "Show in folder", Look::Plain, None, true).clicked() {
+                    crate::win::reveal_in_explorer(p);
+                }
+            }
+            let color = if n.error { c.error.0 } else { c.success.0 };
+            let w = (ui.available_width() - 30.0).clamp(40.0, 360.0);
+            ui.scope(|ui| {
+                ui.set_max_width(w.min(ui.available_width()));
+                ui.add(egui::Label::new(RichText::new(&n.text).color(color)).truncate()).on_hover_text(&n.text);
+            });
+            if !n.error && n.path.is_some() {
+                let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                icon_check(ui.painter(), r, color);
+            }
+            return None;
+        }
+        let mode = self.mode();
+        let mut save = None;
+        if l.pieces.len() > 1 {
+            let problem = if mode == TrimMode::Fast { fast_join_problem(&l.pieces, &l.mix) } else { None };
+            let one = button(ui, theme, "Save in one clip", Look::Primary, None, problem.is_none());
+            let tip = match &problem {
+                Some(why) => format!("{why}, so Fast mode can't join them. Switch to Precise to join them."),
+                None => "Every piece in order, in one new file (the originals stay)".into(),
+            };
+            if one.on_hover_text(tip).clicked() {
+                save = Some(Save::Joined);
+            }
+            if button(ui, theme, "Save individual", Look::Plain, None, true).on_hover_text("Each piece as a new file of its own").clicked() {
+                save = Some(Save::Separate);
+            }
+        } else {
+            if button(ui, theme, "Overwrite", Look::Primary, None, true).on_hover_text("Replace the original file with this version").clicked() {
+                self.confirm_overwrite = true;
+            }
+            if button(ui, theme, "Save as new", Look::Plain, None, true).on_hover_text("A new file next to the original (which stays)").clicked() {
+                save = Some(Save::Joined);
+            }
+        }
+        save
+    }
+
+    /// The clip's name in the middle of the title bar: click it to rename
+    /// the file (Enter saves, Esc cancels); the folder button shows it in
+    /// Explorer.
+    fn title(&mut self, ui: &mut egui::Ui, mid: Rect, theme: &Theme) -> Option<Event> {
+        let c = &theme.colors;
+        let path = match (&self.loaded, &self.loading) {
+            (Some(l), _) => l.probe.path.clone(),
+            (None, Some((p, _))) => p.clone(),
+            _ => return None,
+        };
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        let cy = mid.center().y;
+        let painter = ui.painter().clone();
+
+        if let Some(r) = self.renaming.as_mut().filter(|r| r.path == path) {
+            let field_w = (mid.width() - 76.0).clamp(80.0, 320.0);
+            let x0 = (mid.center().x - (field_w + 76.0) / 2.0).max(mid.left());
+            let field = Rect::from_min_size(pos2(x0, cy - 15.0), vec2(field_w, 30.0));
+            let problem = rename_problem(&path, &r.text);
+            let bad = problem.as_ref().filter(|p| !p.is_empty());
+            painter.rect_filled(field, 6.0, c.widget.0);
+            let edge = if bad.is_some() { c.error.0 } else { c.accent.0 };
+            painter.rect_stroke(field, 6.0, Stroke::new(1.5, edge), egui::StrokeKind::Inside);
+            let id = egui::Id::unique("editor-rename");
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field.shrink2(vec2(10.0, 3.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            let edit = egui::TextEdit::singleline(&mut r.text)
+                .id(id)
+                .frame(egui::Frame::NONE)
+                .font(egui::FontId::proportional(theme.fonts.body + 1.0))
+                .desired_width(field_w - 20.0);
+            let te = child.add(edit);
+            if !r.focused {
+                te.request_focus();
+                r.focused = true;
+                // All of the name selected, so typing replaces it.
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+                    let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(r.text.chars().count()));
+                    state.cursor.set_char_range(Some(all));
+                    state.store(ui.ctx(), id);
+                }
+            }
+            let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let esc = ui.input(|i| i.key_pressed(Key::Escape));
+            let ok_r = Rect::from_min_size(pos2(field.right() + 8.0, cy - 15.0), vec2(30.0, 30.0));
+            let no_r = ok_r.translate(vec2(34.0, 0.0));
+            let ok = tool_at(ui, ok_r, "editor-rename-ok", &icon_check, problem.is_none(), "Rename (Enter)", c);
+            let no = tool_at(ui, no_r, "editor-rename-cancel", &icon_x, true, "Cancel (Esc)", c);
+            // Under the box, over whatever is there: what's wrong, or how
+            // to finish.
+            let (why, color) = match bad {
+                Some(why) => (why.as_str(), c.error.0),
+                None => ("Enter saves, Esc cancels", c.text_dim.0),
+            };
+            egui::Area::new(egui::Id::unique("editor-rename-why"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(pos2(field.left(), field.bottom() + 6.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(c.panel.0)
+                        .stroke(Stroke::new(1.0, c.border.0))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| ui.label(RichText::new(why).color(color)));
+                });
+            if esc || no.clicked() {
+                self.renaming = None;
+                return None;
+            }
+            if (enter || ok.clicked()) && problem.is_none() {
+                let name = r.text.trim().to_string();
+                self.renaming = None;
+                if name == stem {
+                    return None;
+                }
+                // ffmpeg mustn't hold the file open while Windows renames it.
+                if let Some(l) = self.loaded.as_mut() {
+                    l.playing = None;
+                    l.release(Some(&path), true);
+                }
+                return Some(Event::Rename(path, name));
+            }
+            if enter {
+                te.request_focus(); // nothing to save yet: keep typing
+            }
+            return None;
+        }
+
+        // At rest: the name, the extension dimmer, then the folder button.
+        // The mouse over the name shows a box and a pen: click to rename.
+        let can_rename = self.loaded.is_some() && self.export.is_none();
+        let ext_g = painter.layout_no_wrap(ext, egui::FontId::proportional(theme.fonts.body), c.text_dim.0);
+        let name_room = (mid.width() - ext_g.size().x - 70.0).max(30.0);
+        let name_g = super::widgets::one_line(&painter, stem.clone(), egui::FontId::new(theme.fonts.body + 1.0, crate::themes::brand_bold_family()), c.text.0, name_room);
+        let box_w = 10.0 + name_g.size().x + 5.0 + ext_g.size().x + 24.0;
+        let total = box_w + 4.0 + 30.0;
+        let x0 = (mid.center().x - total / 2.0).max(mid.left());
+        let name_box = Rect::from_min_size(pos2(x0, cy - 15.0), vec2(box_w, 30.0));
+        let resp = ui.interact(name_box, egui::Id::unique("editor-title"), if can_rename { Sense::click() } else { Sense::hover() });
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_rename, format!("Rename {stem}")));
+        let hovered = can_rename && resp.hovered();
+        if hovered {
+            painter.rect_filled(name_box, 6.0, c.widget.0);
+            painter.rect_stroke(name_box, 6.0, Stroke::new(1.0, c.border.0), egui::StrokeKind::Inside);
+            let pen = Rect::from_center_size(pos2(name_box.right() - 13.0, cy), vec2(14.0, 14.0));
+            super::library_tab::paint_pen(&painter, pen, c.text_dim.0);
+        }
+        let name_w = name_g.size().x;
+        painter.galley(pos2(name_box.left() + 10.0, cy - name_g.size().y / 2.0), name_g, c.text.0);
+        painter.galley(pos2(name_box.left() + 15.0 + name_w, cy - ext_g.size().y / 2.0 + 1.0), ext_g, c.text_dim.0);
+        let folder = Rect::from_min_size(pos2(name_box.right() + 4.0, cy - 15.0), vec2(30.0, 30.0));
+        if tool_at(ui, folder, "editor-folder", &icon_folder, true, "Show in folder", c).clicked() {
+            crate::win::reveal_in_explorer(&path);
+        }
+        if resp.on_hover_text("Click to rename").on_hover_cursor(CursorIcon::Text).clicked() && can_rename {
+            self.renaming = Some(Renaming { path, text: stem, focused: false });
+        }
+        None
+    }
+
+    /// The editor under its title bar.
+    pub fn body(&mut self, ui: &mut egui::Ui, shared: &mut Shared, library: &LibraryTab) {
+        let ctx = ui.ctx().clone();
+        if self.loading.is_some() || self.adding.is_some() || self.export.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+        if let Some(n) = &self.note {
+            // Fades on time, even if nothing else redraws.
+            let fade_at = n.lasts().saturating_sub(Duration::from_millis(500));
+            ctx.request_repaint_after(if n.alpha() < 1.0 { Duration::from_millis(30) } else { fade_at.saturating_sub(n.at.elapsed()) });
+        }
         if self.loaded.is_some() {
             self.editor(ui, shared);
         } else if self.loading.is_some() {
             ui.centered_and_justified(|ui| ui.spinner());
-        } else if let Some((msg, _, _)) = &self.message {
-            ui.label(RichText::new(msg).color(shared.theme.colors.error.0));
+        } else if let Some(n) = &self.note {
+            ui.centered_and_justified(|ui| ui.label(RichText::new(&n.text).color(shared.theme.colors.error.0)));
         }
-        self.overwrite_dialog(ui.ctx(), shared);
-        self.picker_dialog(ui.ctx(), shared, library);
-        back
+        self.picker_dialog(&ctx, shared, library);
     }
 
     fn editor(&mut self, ui: &mut egui::Ui, shared: &mut Shared) {
@@ -877,355 +1305,232 @@ impl TrimmerTab {
         let exporting_overwrite = self.export.as_ref().is_some_and(|e| e.overwrite);
         let busy = self.export.is_some();
         let ctx = ui.ctx().clone();
-        let typing = ctx.memory(|m| m.focused().is_some());
-        let dialog_open = self.picker.is_some() || self.confirm_overwrite;
-        let colors = shared.theme.colors.clone();
+        // Only a text box keeps the keyboard: a clicked button doesn't (or
+        // Space would press it again instead of playing).
+        let typing = ctx.text_edit_focused();
+        if !typing {
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+        }
+        let dialog_open = self.picker.is_some() || self.confirm_overwrite || self.renaming.is_some();
+        ui.spacing_mut().item_spacing.y = 0.0; // the rows are measured below
+        let theme = shared.theme.clone();
+        let c = &theme.colors;
         let adding = self.adding.is_some();
         let mut open_picker = false;
+        let mut go_full = false;
         let l = self.loaded.as_mut().expect("checked by caller");
 
         if !typing && !dialog_open {
             handle_keys(&ctx, l, mode);
+            if ctx.input(|i| i.key_pressed(Key::F) && !i.modifiers.command) {
+                go_full = true;
+            }
         }
-        // The preview area: the controls below take what they took last
-        // frame (rows wrap on narrow windows); the preview gets the rest.
-        // (At the smallest window size the controls need nearly all of it.)
+        // The video takes what the controls leave, but never less than 40 %
+        // of the height: then the sound rows scroll instead.
+        let mut rows = track_rows(&l.pieces, theme.dark);
+        // An app's waveform in its icon's color (Discord blue...).
+        for row in &mut rows {
+            if let Track::App(name) = &row.track
+                && let Some((_, Some(color))) = app_icon(&ctx, &mut self.icons, name)
+            {
+                row.color = for_theme(*color, theme.dark);
+            }
+        }
         let avail = ui.available_size();
-        let short = avail.y < 470.0;
-        let area = vec2(avail.x, (avail.y - self.controls_h).max(if short { 60.0 } else { 80.0 }));
-        l.fit_to(area, ctx.pixels_per_point());
+        let fixed = PLAYER_H + TOOLS_H + RULER_H + STRIP_H + 6.0;
+        let rows_h = if rows.is_empty() { 0.0 } else { rows.len() as f32 * ROW_H + 6.0 };
+        let video_h = (avail.y - fixed - rows_h).max((avail.y * 0.4).max(100.0).min(avail.y - fixed)).max(60.0);
+        let rows_room = (avail.y - fixed - video_h).clamp(0.0, rows_h);
+        let several = l.pieces.len() > 1;
+
+        // ---- the video ----------------------------------------------------------
+        let (panel, _) = ui.allocate_exact_size(vec2(avail.x, video_h), Sense::hover());
+        ui.painter().rect_filled(panel, 8.0, c.preview.0);
+        l.fit_to(panel.size(), ctx.pixels_per_point());
         if !exporting_overwrite {
             pump(&ctx, l, mode);
         }
         sync_audio(l, shared.settings.trimmer.preview_volume);
-        let several = l.pieces.len() > 1;
-
-        // ---- preview -------------------------------------------------------
         let (w, h) = (l.size.0 as f32, l.size.1 as f32);
-        let scale = (area.x / w).min(area.y / h);
-        let img_size = vec2(w * scale, h * scale);
-        let (rect, _) = ui.allocate_exact_size(area, Sense::hover());
-        let img_rect = Rect::from_center_size(rect.center(), img_size);
-        ui.painter().rect_filled(img_rect, 0.0, Color32::BLACK);
+        let scale = (panel.width() / w).min(panel.height() / h);
+        let img_rect = Rect::from_center_size(panel.center(), vec2(w * scale, h * scale));
         if let Some(tex) = &l.texture {
-            ui.painter().image(tex.id(), img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            // Rounded where the picture reaches the panel's rounded corners.
+            let (dx, dy) = (img_rect.left() - panel.left(), img_rect.top() - panel.top());
+            let round = if (dx < 1.0 && dy < 8.0) || (dy < 1.0 && dx < 8.0) { 8 } else { 0 };
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            ui.painter().add(egui::epaint::RectShape::filled(img_rect, round, Color32::WHITE).with_texture(tex.id(), uv));
         } else {
-            ui.put(img_rect, egui::Spinner::new());
+            ui.put(Rect::from_center_size(panel.center(), vec2(28.0, 28.0)), egui::Spinner::new());
         }
-        // Full screen: a double-click on the video, F, or the button in its
-        // bottom-right corner (clearer while the mouse is over the video).
-        let video = ui.interact(img_rect, ui.scope_id().with("video"), Sense::click());
-        let mut go_full = video.double_clicked();
-        if !typing && !dialog_open && ctx.input(|i| i.key_pressed(Key::F) && !i.modifiers.command) {
+        // A click plays or pauses; a double-click goes full screen.
+        let video = ui.interact(img_rect, egui::Id::unique("editor-video"), Sense::click());
+        video.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Video"));
+        if video.clicked() {
+            toggle_play(l, mode);
+        }
+        if video.double_clicked() {
             go_full = true;
         }
-        const FULL_BTN: f32 = 30.0;
-        if img_rect.width() > 4.0 * FULL_BTN && img_rect.height() > 2.5 * FULL_BTN {
-            let btn = Rect::from_min_size(img_rect.right_bottom() - vec2(FULL_BTN + 8.0, FULL_BTN + 8.0), vec2(FULL_BTN, FULL_BTN));
-            let r = ui.interact(btn, ui.scope_id().with("full-screen"), Sense::click());
-            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Full screen"));
-            let near = r.hovered() || video.hovered();
-            let p = ui.painter();
-            p.rect_filled(btn, 7.0, Color32::from_black_alpha(if r.hovered() { 210 } else if near { 150 } else { 95 }));
-            icon_expand(p, btn.shrink(8.5), Color32::from_white_alpha(if near { 255 } else { 190 }));
-            if r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Full screen (F, or double-click the video)").clicked() {
-                go_full = true;
-            }
+        video.on_hover_cursor(CursorIcon::PointingHand);
+
+        // ---- under it: time, play, volume, full screen -----------------------------
+        let (row, _) = ui.allocate_exact_size(vec2(avail.x, PLAYER_H), Sense::hover());
+        let mut volume = shared.settings.trimmer.preview_volume;
+        if player_row(ui, row, l, mode, &theme, &mut volume, &mut self.unmuted) {
+            go_full = true;
         }
-
-        // ---- transport -------------------------------------------------------
-        let p = l.probe.clone();
-        let n = p.frame_count();
-        let controls_top = ui.cursor().top();
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("|<").on_hover_text("Go to the piece's start (Home)").clicked() {
-                let f = l.piece().first(mode);
-                stop_and_seek(l, f);
-            }
-            if ui.button("<").on_hover_text("Previous frame (Left arrow; Shift: 1 s)").clicked() {
-                stop_and_seek(l, l.playhead.saturating_sub(1));
-            }
-            let play_label = if l.playing.is_some() { "Pause" } else { "Play" };
-            let play_tip = if several { "Space. Plays through the pieces in order." } else { "Space" };
-            if ui.add(egui::Button::new(play_label).min_size(vec2(80.0, 0.0))).on_hover_text(play_tip).clicked() {
-                toggle_play(l, mode);
-            }
-            if ui.button(">").on_hover_text("Next frame (Right arrow; Shift: 1 s)").clicked() {
-                stop_and_seek(l, (l.playhead + 1).min(n - 1));
-            }
-            if ui.button(">|").on_hover_text("Go to the piece's end (End)").clicked() {
-                let f = l.piece().end;
-                stop_and_seek(l, f);
-            }
-            ui.separator();
-            if ui.button("Start [I]").on_hover_text("Start the piece at the playhead").clicked() {
-                l.edit(|l| l.set_start(l.playhead));
-            }
-            if ui.button("End [O]").on_hover_text("End the piece at the playhead").clicked() {
-                l.edit(|l| l.set_end(l.playhead));
-            }
-            let split_tip = match mode {
-                TrimMode::Fast => "Cut the piece in two at the keyframe before the playhead (Fast mode cuts on keyframes, one per second). To remove a part, split before and after it.",
-                TrimMode::Precise => "Cut the piece in two at the playhead. To remove a part, split before and after it.",
-            };
-            let split = ui
-                .add_enabled(l.split_point(mode).is_some(), egui::Button::new("Split [S]"))
-                .on_hover_text(split_tip)
-                .on_disabled_hover_text("Move the playhead inside the piece (past its first second in Fast mode) to split it there");
-            if split.clicked() {
-                l.edit(|l| l.split(mode));
-            }
-            ui.separator();
-            // The volume slider is a few widgets side by side: start a new
-            // row rather than let it run past the window's edge.
-            if p.audio_tracks > 0 && ui.available_size_before_wrap().x < 200.0 {
-                ui.end_row();
-            }
-            if p.audio_tracks == 0 {
-                ui.label(dim(shared, "No sound in this clip"));
-            } else {
-                let mut pct = (shared.settings.trimmer.preview_volume * 100.0).round() as u32;
-                ui.label("Sound").on_hover_text("Preview volume (doesn't change the clip)");
-                ui.spacing_mut().slider_width = 90.0;
-                if ui.add(egui::Slider::new(&mut pct, 0..=100).suffix(" %")).changed() {
-                    shared.settings.trimmer.preview_volume = pct as f32 / 100.0;
-                    shared.mark_dirty();
-                }
-            }
-            // Never split mid-text; on a narrow window it moves down whole
-            // (without a divider at the start of the new row).
-            let time = RichText::new(format!("{} / {}", fmt_time(p.time_of(l.playhead)), fmt_time(p.duration()))).monospace();
-            let time_w = super::widgets::text_width(ui, time.clone(), egui::TextStyle::Monospace);
-            if ui.available_size_before_wrap().x < time_w + 16.0 {
-                ui.end_row();
-            } else {
-                ui.separator();
-            }
-            ui.add(egui::Label::new(time).wrap_mode(egui::TextWrapMode::Extend));
-        });
-
-        // ---- timeline ----------------------------------------------------------
-        ui.add_space(4.0);
-        if !exporting_overwrite {
-            l.update_strip(&ctx);
+        if volume != shared.settings.trimmer.preview_volume {
+            shared.settings.trimmer.preview_volume = volume;
+            shared.mark_dirty();
         }
-        timeline(ui, l, &colors, mode, shared.theme.corner_radius, short);
+        let wide = ui.clip_rect().x_range();
+        ui.painter().hline(wide, row.bottom(), Stroke::new(1.0, c.border.0));
 
-        // ---- pieces, and the clip's own sound beside them when it fits ----------
-        // (on its own row under them otherwise): the rows saved go to the
-        // preview.
-        ui.add_space(6.0);
-        let has_mix = l.pieces.iter().any(|p| p.probe.audio_tracks > 0);
-        let can_add = !adding && !busy;
-        const MIX_GAP: f32 = 24.0;
-        if has_mix && pieces_width(ui, l.pieces.len()) + MIX_GAP + mix_width(ui) <= ui.available_width() {
-            ui.horizontal(|ui| {
-                if pieces_strip(ui, l, &colors, mode, can_add, short) {
-                    open_picker = true;
-                }
-                ui.add_space(MIX_GAP);
-                ui.vertical(|ui| {
-                    // Level with the middle of the cards.
-                    ui.add_space(((card_size(short).y - 28.0) / 2.0).max(0.0));
-                    mix_row(ui, l, shared, short);
-                });
-            });
-        } else {
-            if pieces_strip(ui, l, &colors, mode, can_add, short) {
-                open_picker = true;
-            }
-            if has_mix {
-                mix_row(ui, l, shared, short);
-            }
-        }
-
-        // ---- selection info + export -----------------------------------------
-        let piece = l.piece().clone();
-        let eff = piece.first(mode);
-        let join_problem = if several && mode == TrimMode::Fast { fast_join_problem(&l.pieces, &l.mix) } else { None };
-        // The selection, then Mode + the save buttons on the same row when
-        // they fit (moving down whole when they don't), then the status.
-        let mut save = None;
-        let mut reveal = None;
-        let mut save_w = 0.0;
-        ui.horizontal_wrapped(|ui| {
-            if self.save_inline {
-                // The small buttons and labels level with the save buttons.
-                ui.set_row_height(ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y);
-            }
-            if ui.add_enabled(!l.undo.is_empty(), egui::Button::new("Undo").small()).on_hover_text("Undo the last change (Ctrl+Z)").clicked() {
+        // ---- tools -------------------------------------------------------------------
+        let (bar, _) = ui.allocate_exact_size(vec2(avail.x, TOOLS_H), Sense::hover());
+        let tools = overlay(ui, bar, false, "editor-tools", |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if tool(ui, &icon_undo, !l.undo.is_empty(), "Undo (Ctrl+Z)", c).clicked() {
                 l.undo(mode);
             }
-            if ui.add_enabled(!l.redo.is_empty(), egui::Button::new("Redo").small()).on_hover_text("Redo (Ctrl+Y)").clicked() {
+            if tool(ui, &icon_redo, !l.redo.is_empty(), "Redo (Ctrl+Y)", c).clicked() {
                 l.redo(mode);
             }
-            ui.separator();
-            if several {
-                if ui.add_enabled(l.sel > 0, egui::Button::new("Earlier").small()).on_hover_text("Move the piece one place earlier").clicked() {
-                    l.edit(|l| l.move_by(-1));
-                }
-                if ui.add_enabled(l.sel + 1 < l.pieces.len(), egui::Button::new("Later").small()).on_hover_text("Move the piece one place later").clicked() {
-                    l.edit(|l| l.move_by(1));
-                }
-                if ui.add(egui::Button::new("Remove").small()).on_hover_text("Leave this piece out (Delete)").clicked() {
-                    l.edit(|l| l.remove(mode));
-                }
-                ui.label(RichText::new(format!("Piece {} of {}:", l.sel + 1, l.pieces.len())).strong());
-            }
-            let info = format!(
-                "Start {}   End {}   Length {}",
-                fmt_time(p.time_of(eff)),
-                fmt_time(p.time_of(piece.end) + p.frame_duration()),
-                fmt_time(piece.seconds(mode))
-            );
-            whole_label(ui, info);
-            if mode == TrimMode::Fast && eff != piece.start {
-                whole_label(ui, dim(shared, "(start snapped back to a keyframe)"));
-            }
-            if several {
-                let total: f64 = l.pieces.iter().map(|p| p.seconds(mode)).sum();
-                whole_label(ui, RichText::new(format!("Total {}", fmt_length(total))).strong());
-            }
-
-            // Mode + save buttons, all together here or on the next row.
-            // Their width is the sum of theirs (as measured last frame), so
-            // where they go doesn't change it.
-            let sp = ui.spacing().item_spacing.x;
-            let inline = ui.available_size_before_wrap().x >= self.save_w + 16.0;
-            if inline {
-                ui.separator();
-            } else {
-                ui.end_row();
-            }
-            if inline != self.save_inline {
-                // The row's height for the next frame.
-                self.save_inline = inline;
-                ui.ctx().request_repaint();
-            }
-            let mut w = |r: egui::Response| {
-                save_w += r.rect.width() + sp;
-                r
+            let (sep, _) = ui.allocate_exact_size(vec2(14.0, 20.0), Sense::hover());
+            ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, c.border.0));
+            let can_split = l.split_point(mode).is_some();
+            let split_tip = match (can_split, mode) {
+                (false, _) => "Split: move the playhead inside the piece first (past its first second in Fast mode) (S)",
+                (true, TrimMode::Fast) => "Split at the keyframe before the playhead (S). To cut a part out, split before and after it.",
+                (true, TrimMode::Precise) => "Split at the playhead (S). To cut a part out, split before and after it.",
             };
-            w(ui.label("Mode:"));
-            w(ui.radio_value(&mut self.precise, false, "Fast"))
-                .on_hover_text("Lossless and instant. Starts snap to the previous keyframe (one per second).");
-            w(ui.radio_value(&mut self.precise, true, "Precise"))
-                .on_hover_text("Frame-exact starts, and joins any clips. Re-encodes with your encoder at high bitrate (takes a few seconds).");
-            w(ui.separator());
-            let accent = |text: &str| egui::Button::new(RichText::new(text).color(colors.accent_text.0)).fill(colors.accent.0);
-            if several {
-                let one = w(ui.add_enabled(!busy && join_problem.is_none(), accent("Save as one clip")))
-                    .on_hover_text("Every piece in order, in a new file (the originals stay)");
-                if one.clicked() {
-                    save = Some(Save::Joined);
-                }
-                if w(ui.add_enabled(!busy, egui::Button::new("Save each piece"))).on_hover_text("One new file per piece").clicked() {
-                    save = Some(Save::Separate);
-                }
-            } else {
-                if w(ui.add_enabled(!busy, egui::Button::new("Save as new file"))).clicked() {
-                    save = Some(Save::Joined);
-                }
-                if w(ui.add_enabled(!busy, accent("Overwrite original"))).clicked() {
-                    self.confirm_overwrite = true;
-                }
+            if tool(ui, &icon_scissors, can_split, split_tip, c).clicked() {
+                l.edit(|l| l.split(mode));
             }
-            if w(ui.button("Show in folder")).clicked() {
-                crate::win::reveal_in_explorer(&p.path);
+            if tool(ui, &icon_set_start, true, "Start here: the piece starts at the playhead (I)", c).clicked() {
+                l.edit(|l| l.set_start(l.playhead));
             }
-
-            // The status: export progress, the last result, why the clips
-            // can't be joined losslessly, or a clip being added. After the
-            // buttons when there's room, else on a line of its own; there
-            // even when empty, so the preview doesn't jump when something
-            // shows up in it.
-            if ui.available_size_before_wrap().x < STATUS_MIN_W {
-                ui.end_row();
+            if tool(ui, &icon_set_end, true, "End here: the piece ends at the playhead (O)", c).clicked() {
+                l.edit(|l| l.set_end(l.playhead));
             }
-            let status_w = ui.available_size_before_wrap().x;
-            ui.allocate_ui_with_layout(vec2(status_w, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.set_min_size(vec2(status_w, 26.0));
-                if let Some(ex) = &self.export {
-                    let bar_w = (status_w - 90.0).clamp(80.0, 320.0);
-                    ui.add(egui::ProgressBar::new(ex.progress).desired_width(bar_w).show_percentage());
-                    if ui.button("Cancel").clicked() {
-                        ex.cancel.store(true, Ordering::Relaxed);
-                    }
-                } else if let Some((msg, is_err, path)) = &self.message {
-                    let col = if *is_err { colors.error.0 } else { colors.success.0 };
-                    // Shortened to leave room for "Show" (hover: all of it).
-                    let show_w = match path {
-                        Some(_) => super::widgets::button_width(ui, "Show") + ui.spacing().item_spacing.x,
-                        None => 0.0,
+            let tip = if several { "Remove this piece (Delete)" } else { "Remove a piece: split first, the only piece can't be removed (Delete)" };
+            if tool(ui, &icon_trash, several, tip, c).clicked() {
+                l.edit(|l| l.remove(mode));
+            }
+        });
+        let right = overlay(ui, bar, true, "editor-mode-add", |ui| {
+            let add = button(ui, &theme, "Add clip", Look::Outline, Some(&icon_plus), !adding && !busy);
+            if add.on_hover_text("Put another clip after this one, to join them").clicked() {
+                open_picker = true;
+            }
+            ui.add_space(6.0);
+            segmented(ui, &theme, &mut self.precise);
+        });
+        // Between them: the pieces (when there are several) and a word on
+        // what's going on.
+        let middle = Rect::from_min_max(pos2(tools.right() + 14.0, bar.top()), pos2((right.left() - 14.0).max(tools.right() + 14.0), bar.bottom()));
+        let problem = if several && mode == TrimMode::Fast { fast_join_problem(&l.pieces, &l.mix) } else { None };
+        let status = overlay(ui, middle, true, "editor-status", |ui| {
+            if adding {
+                ui.label(dim(shared, "Adding clip..."));
+                ui.spinner();
+            } else if let Some(why) = &problem {
+                let text = RichText::new("These clips differ. Switch to Precise to join them.").color(c.warning.0);
+                ui.add(egui::Label::new(text).truncate()).on_hover_text(format!("{why}, so Fast mode can't join them losslessly."));
+            } else if !several {
+                let p = l.piece();
+                if p.start > 0 || p.end + 1 < p.probe.frame_count() {
+                    let first = p.first(mode);
+                    let text = format!(
+                        "{} \u{2013} {}  ·  {}",
+                        fmt_clock(p.probe.time_of(first)),
+                        fmt_clock(p.probe.time_of(p.end) + p.probe.frame_duration()),
+                        fmt_length(p.seconds(mode))
+                    );
+                    let tip = if mode == TrimMode::Fast && first != p.start {
+                        "What gets saved. Fast mode starts at the keyframe before the start handle."
+                    } else {
+                        "What gets saved"
                     };
-                    let text_w = (ui.available_width() - show_w).max(40.0);
-                    ui.allocate_ui_with_layout(vec2(text_w, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(msg).color(col)).truncate());
-                    });
-                    if let Some(p) = path {
-                        if ui.small_button("Show").clicked() {
-                            reveal = Some(p.clone());
+                    ui.add(egui::Label::new(dim(shared, text)).truncate()).on_hover_text(tip);
+                }
+            }
+        });
+        if several {
+            let chips = Rect::from_min_max(middle.min, pos2((status.left() - 12.0).max(middle.left()), middle.bottom()));
+            overlay(ui, chips, false, "editor-chips", |ui| piece_chips(ui, l, &theme, mode));
+        }
+
+        // ---- the timeline: time marks, the clip's pictures, its sound -------------------
+        if !exporting_overwrite {
+            l.update_pictures(&ctx);
+        }
+        ui.add_space(6.0);
+        let (ruler_row, _) = ui.allocate_exact_size(vec2(avail.x, RULER_H), Sense::hover());
+        let (strip_row, _) = ui.allocate_exact_size(vec2(avail.x, STRIP_H), Sense::hover());
+        let track_x = egui::Rangef::new(ruler_row.left() + LABEL_W, ruler_row.right());
+        let ruler = Rect::from_x_y_ranges(track_x, ruler_row.y_range());
+        let strip = Rect::from_x_y_ranges(track_x, strip_row.y_range());
+        let has_sound = l.pieces.iter().any(|p| p.probe.audio_tracks > 0);
+        let all_label = Rect::from_min_max(strip_row.min, pos2(track_x.min, strip_row.bottom()));
+        let all = Row { track: Track::All, name: "All sound".into(), letter: String::new(), color: c.text.0 };
+        track_label(ui, all_label, &theme, &all, true, &mut self.icons, if has_sound { Some(&mut l.mix.clip) } else { None });
+        ruler_ui(ui, ruler, l, mode, c);
+        strip_ui(ui, strip, l, c, mode);
+
+        let mut bottom = strip.bottom();
+        if !rows.is_empty() && rows_room > ROW_H / 2.0 {
+            ui.add_space(6.0);
+            let kept = kept_ranges(l, mode, track_x);
+            let levels = l.waves.iter().find(|(p, _)| Arc::ptr_eq(p, &l.probe)).map(|(_, w)| w);
+            // Each row's loudness, worked out before the volumes are borrowed.
+            let heights: Vec<Option<Vec<f32>>> = rows
+                .iter()
+                .map(|r| {
+                    let gain = r.track.volume(&l.mix) * l.mix.clip;
+                    let index = r.track.index_in(&l.probe)?;
+                    levels.and_then(|w| {
+                        w.with(|all| {
+                            // Each row on its own scale: its loudest moment
+                            // fills it (a near-silent track isn't blown up).
+                            let lv = all.get(index)?;
+                            let top = lv.iter().max().map_or(1.0, |m| crate::trimmer::waves::height_of(*m, 1.0)).max(0.4);
+                            Some(wave_heights(lv, &l.probe, track_x.span(), gain, top))
+                        })
+                    })
+                })
+                .collect();
+            let out = ui.scope(|ui| {
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
+                egui::ScrollArea::vertical().id_salt("editor-tracks").max_height(rows_room - 6.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for (row, heights) in rows.iter().zip(&heights) {
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+                        let wave = Rect::from_x_y_ranges(track_x, r.y_range().shrink(3.0));
+                        draw_wave(ui.painter(), wave, heights.as_deref(), row.color, c, &kept);
+                        let label = Rect::from_min_max(r.min, pos2(track_x.min, r.bottom()));
+                        let mut v = row.track.volume(&l.mix);
+                        track_label(ui, label, &theme, row, false, &mut self.icons, Some(&mut v));
+                        if v != row.track.volume(&l.mix) {
+                            row.track.set_volume(&mut l.mix, v);
                         }
                     }
-                } else if let Some(why) = &join_problem {
-                    let text = format!("{why}, so they can only be joined in Precise mode.");
-                    ui.add(egui::Label::new(RichText::new(text).color(colors.warning.0)).truncate());
-                } else if adding {
-                    ui.spinner();
-                    ui.label(dim(shared, "Adding clip..."));
-                }
+                })
             });
-        });
-        self.save_w = save_w;
-        if let Some(p) = reveal {
-            crate::win::reveal_in_explorer(&p);
+            bottom = out.inner.inner_rect.bottom();
         }
-        let used = ui.cursor().top() - controls_top;
-        if (used - self.controls_h).abs() > 0.5 {
-            self.controls_h = used;
-            ctx.request_repaint();
-        }
+        // The playhead, from the time marks down through every row.
+        let px = track_x.min + track_x.span() * (l.playhead as f32 / (l.probe.frame_count() - 1).max(1) as f32);
+        draw_playhead(ui.painter(), px, ruler.bottom() - 9.0, bottom, c);
+
         if open_picker {
             self.picker = Some(Picker::default());
         }
-        if let Some(s) = save {
-            self.start_export(s, shared);
-        }
         if go_full {
             self.enter_fullscreen(&ctx);
-        }
-    }
-
-    fn overwrite_dialog(&mut self, ctx: &egui::Context, shared: &mut Shared) {
-        if !self.confirm_overwrite {
-            return;
-        }
-        let name = self
-            .loaded
-            .as_ref()
-            .map(|l| l.probe.path.file_name().unwrap_or_default().to_string_lossy().to_string())
-            .unwrap_or_default();
-        let mut choice = None;
-        egui::Modal::new(egui::Id::unique("confirm_overwrite")).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.heading("Overwrite original?");
-            ui.label(format!("{name} will be replaced by the trimmed version. This can't be undone."));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Overwrite").clicked() {
-                    choice = Some(true);
-                }
-                if ui.button("Cancel").clicked() {
-                    choice = Some(false);
-                }
-            });
-        });
-        if let Some(yes) = choice {
-            self.confirm_overwrite = false;
-            if yes {
-                self.start_export(Save::Overwrite, shared);
-            }
         }
     }
 
@@ -1319,8 +1624,7 @@ impl TrimmerTab {
         if overwrite {
             // ffmpeg's preview decoder holds the file open; Windows won't
             // replace a file that's open, so release it first.
-            l.decoder = None;
-            l.strips.iter_mut().for_each(|s| s.film.stop_and_wait());
+            l.release(None, true);
         }
         let encoder = shared.settings.video.encoder;
         let hevc_ok = shared.settings.hardware.as_ref().is_some_and(|h| h.can_hevc(encoder));
@@ -1344,7 +1648,9 @@ impl TrimmerTab {
             };
             let _ = tx.send(ExportMsg::Done(result.map_err(|e| format!("{e:#}"))));
         });
-        self.message = None;
+        self.note = None;
+        self.confirm_overwrite = false;
+        self.renaming = None;
         self.export = Some(Export { sources: l.paths(), rx, progress: 0.0, cancel, overwrite });
     }
 }
@@ -1451,6 +1757,11 @@ fn pump(ctx: &egui::Context, l: &mut Loaded, mode: TrimMode) {
                 l.playhead = end;
                 l.playing = None;
             }
+        } else if target + 1 >= l.probe.frame_count() {
+            // Played on from past the piece (the time marks put it there):
+            // stop at the clip's end.
+            l.playhead = l.probe.frame_count() - 1;
+            l.playing = None;
         } else {
             l.playhead = target;
         }
@@ -1658,501 +1969,6 @@ fn show(ctx: &egui::Context, l: &mut Loaded, cache_index: usize) {
     l.shown = Some(f.index);
 }
 
-/// How loud the clip's sound is in the saved clip ("Clip audio") and, for
-/// clips with separate tracks, "Advanced sound options": each app, the PC
-/// sound of clips recorded before app tracks, and your voice.
-fn mix_row(ui: &mut egui::Ui, l: &mut Loaded, shared: &Shared, short: bool) {
-    let theme = shared.theme.clone();
-    let separate = l.pieces.iter().any(|p| p.probe.separate_audio);
-    ui.horizontal_wrapped(|ui| {
-        // Labels, sliders and the button share a middle line.
-        ui.set_row_height(28.0);
-        ui.label("Clip audio").on_hover_text(CLIP_TIP);
-        volume_slider(ui, &theme, &mut l.mix.clip, CLIP_TIP);
-        if separate {
-            if ui.available_size_before_wrap().x < super::widgets::button_width(ui, ADVANCED) {
-                ui.end_row();
-            }
-            let button = egui::Button::new(ADVANCED).selected(l.sound_open);
-            let resp = ui.add(button).on_hover_text("Each app's sound and your voice");
-            if resp.clicked() {
-                l.sound_open = !l.sound_open;
-            }
-            let Loaded { pieces, mix, icons, sound_open, .. } = l;
-            egui::Popup::from_response(&resp)
-                .open_bool(sound_open)
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .show(|ui| sound_options(ui, pieces, mix, icons, shared));
-        }
-        let some_plain = l.pieces.iter().any(|p| p.probe.audio_tracks > 0 && !p.probe.separate_audio);
-        let beyond_clip = Mix { clip: 1.0, ..l.mix.clone() }.changed();
-        if some_plain && beyond_clip {
-            ui.label(dim(shared, "(clips recorded without separate tracks: only Clip audio)"));
-        }
-    });
-    ui.add_space(if short { 0.0 } else { 4.0 });
-}
-
-const ADVANCED: &str = "Advanced sound options";
-const CLIP_TIP: &str = "How loud the clip's sound is in the saved clip. Double-click: as recorded.";
-
-/// A 0-200 % volume slider and its value.
-fn volume_slider(ui: &mut egui::Ui, theme: &crate::themes::Theme, value: &mut f32, tip: &str) {
-    if super::widgets::pill_slider_to(ui, theme, value, Mix::MAX, MIX_SLIDER_W).on_hover_text(tip).changed() {
-        *value = (*value * 100.0).round() / 100.0;
-    }
-    super::widgets::label_w(ui, &format!("{:.0} %", *value * 100.0), MIX_VALUE_W);
-}
-
-/// What a row of the sound options stands for (its icon).
-enum Who<'a> {
-    App(&'a str),
-    Others,
-    Pc,
-    Voice,
-}
-
-/// The "Advanced sound options" popup: one row per app (in the order the
-/// pieces have them), the PC sound for clips without app tracks, your voice.
-fn sound_options(
-    ui: &mut egui::Ui,
-    pieces: &[Piece],
-    mix: &mut Mix,
-    icons: &mut std::collections::HashMap<String, Option<TextureHandle>>,
-    shared: &Shared,
-) {
-    const TIP: &str = "How loud this is in the saved clip. Double-click: as recorded.";
-    let theme = shared.theme.clone();
-    let mut apps: Vec<&str> = Vec::new();
-    for p in pieces {
-        for a in p.probe.apps() {
-            if !apps.contains(&a.as_str()) {
-                apps.push(a);
-            }
-        }
-    }
-    let old = pieces.iter().any(|p| p.probe.separate_audio && p.probe.apps().is_empty());
-    ui.set_min_width(330.0);
-    ui.label(RichText::new("Sound in the saved clip").strong());
-    ui.add_space(4.0);
-    let name_w = apps
-        .iter()
-        .map(|a| super::widgets::text_width(ui, *a, egui::TextStyle::Body))
-        .chain(["PC sound", "Your voice"].map(|t| super::widgets::text_width(ui, t, egui::TextStyle::Body)))
-        .fold(0.0f32, f32::max)
-        .min(170.0);
-    let row = |ui: &mut egui::Ui, who: Who, label: &str, value: &mut f32, icons: &mut std::collections::HashMap<String, Option<TextureHandle>>| {
-        ui.horizontal(|ui| {
-            ui.set_height(30.0);
-            row_icon(ui, &who, icons, &theme);
-            ui.allocate_ui_with_layout(vec2(name_w, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.set_min_width(name_w);
-                ui.add(egui::Label::new(label).truncate()).on_hover_text(label);
-            });
-            volume_slider(ui, &theme, value, TIP);
-        });
-    };
-    for name in &apps {
-        let who = if *name == crate::audio::OTHER_APPS { Who::Others } else { Who::App(name) };
-        let mut v = mix.app(name);
-        row(ui, who, name, &mut v, icons);
-        if v != mix.app(name) {
-            *mix.app_mut(name) = v;
-        }
-    }
-    if old {
-        let label = if apps.is_empty() { "PC sound" } else { "PC sound (older clips)" };
-        row(ui, Who::Pc, label, &mut mix.pc, icons);
-    }
-    row(ui, Who::Voice, "Your voice", &mut mix.mic, icons);
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        let muted = mix.mic == 0.0;
-        let c = &shared.theme.colors;
-        let mute = match muted {
-            true => egui::Button::new(RichText::new("Mute voice").color(c.accent_text.0)).fill(c.accent.0),
-            false => egui::Button::new("Mute voice"),
-        };
-        if ui.add(mute.small().selected(muted)).on_hover_text("Leave your voice out of the saved clip").clicked() {
-            mix.mic = if muted { 1.0 } else { 0.0 };
-        }
-        let reset = Mix { clip: mix.clip, ..Mix::default() };
-        if ui.add_enabled(*mix != reset, egui::Button::new("As recorded").small()).on_hover_text("Every app and your voice at 100 %").clicked() {
-            *mix = reset;
-        }
-    });
-    if apps.is_empty() && !old {
-        ui.label(dim(shared, "No app had its own track in these clips."));
-    }
-}
-
-/// A row's icon: the app's own (saved by the recorder), else its initial;
-/// a grid for other apps, a speaker for the PC sound, a microphone.
-fn row_icon(ui: &mut egui::Ui, who: &Who, icons: &mut std::collections::HashMap<String, Option<TextureHandle>>, theme: &crate::themes::Theme) {
-    let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-    let p = ui.painter();
-    let c = &theme.colors;
-    match who {
-        Who::App(name) => {
-            let tex = icons.entry(name.to_string()).or_insert_with(|| {
-                let (w, h, rgba) = read_icon(&crate::audio::icons::path_for(name))?;
-                let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-                Some(ui.ctx().load_texture(format!("app-icon-{name}"), img, TextureOptions::LINEAR))
-            });
-            match tex {
-                Some(t) => {
-                    p.image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                }
-                None => {
-                    p.rect_filled(rect.shrink(1.0), 5.0, c.accent.0);
-                    let letter = name.chars().next().unwrap_or('?').to_uppercase().to_string();
-                    p.text(rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(13.0), c.accent_text.0);
-                }
-            }
-        }
-        Who::Others => {
-            let s = rect.shrink(4.0);
-            let cell = (s.width() - 2.0) / 2.0;
-            for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-                let min = s.min + vec2(x * (cell + 2.0), y * (cell + 2.0));
-                p.rect_filled(Rect::from_min_size(min, vec2(cell, cell)), 2.0, c.text_dim.0);
-            }
-        }
-        Who::Pc => super::chrome::paint_icon(p, rect, super::chrome::Icon::Sound, c.text_dim.0),
-        Who::Voice => {
-            // A microphone: capsule, cradle, stand.
-            let u = rect.width() / 20.0;
-            let at = |x: f32, y: f32| rect.center() + vec2(x, y) * u;
-            let stroke = Stroke::new(1.6 * u.max(0.75), c.text_dim.0);
-            p.rect_filled(Rect::from_min_max(at(-3.0, -8.0), at(3.0, 3.0)), 3.0 * u, c.text_dim.0);
-            let cradle: Vec<Pos2> =
-                (0..=12).map(|i| std::f32::consts::PI * i as f32 / 12.0).map(|a| at(-6.0 * a.cos(), 0.0 + 6.0 * a.sin())).collect();
-            p.add(egui::Shape::line(cradle, stroke));
-            p.line_segment([at(0.0, 6.0), at(0.0, 9.0)], stroke);
-        }
-    }
-}
-
-/// A saved app icon (a small RGBA PNG).
-fn read_icon(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).ok()?));
-    let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buf).ok()?;
-    (info.color_type == png::ColorType::Rgba && info.width <= 256 && info.height <= 256)
-        .then(|| (info.width, info.height, buf[..(info.width * info.height * 4) as usize].to_vec()))
-}
-
-/// A piece's card in [`pieces_strip`] (flatter in a `short` window).
-fn card_size(short: bool) -> egui::Vec2 {
-    vec2(168.0, if short { 40.0 } else { 50.0 })
-}
-
-/// The narrowest the status goes after the save buttons (else it takes a
-/// line of its own). Long messages shorten to fit; hover shows them whole.
-const STATUS_MIN_W: f32 = 150.0;
-
-/// A label that never splits mid-text: on a narrow window it moves to the
-/// next row whole.
-fn whole_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) {
-    let text = text.into();
-    if ui.available_size_before_wrap().x < super::widgets::text_width(ui, text.clone(), egui::TextStyle::Body) {
-        ui.end_row();
-    }
-    ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend));
-}
-
-/// The "+ Add clip" card's width.
-const ADD_CARD_W: f32 = 120.0;
-
-/// How wide [`pieces_strip`] is with `n` pieces (it scrolls when wider than
-/// the window).
-fn pieces_width(ui: &egui::Ui, n: usize) -> f32 {
-    let sp = ui.spacing().item_spacing.x;
-    n as f32 * (card_size(false).x + 4.0 + sp) + ADD_CARD_W + sp
-}
-
-/// How wide [`mix_row`] is on one row (without the note it shows for clips
-/// recorded without separate tracks: that one may wrap).
-fn mix_width(ui: &egui::Ui) -> f32 {
-    let sp = ui.spacing().item_spacing.x;
-    let text = |t: &str| super::widgets::text_width(ui, t, egui::TextStyle::Body);
-    text("Clip audio") + MIX_SLIDER_W + MIX_VALUE_W + super::widgets::button_width(ui, ADVANCED) + 4.0 * sp
-}
-
-const MIX_SLIDER_W: f32 = 120.0;
-const MIX_VALUE_W: f32 = 44.0;
-
-/// The pieces in order, as cards (click one to select it; flatter in a
-/// `short` window), then an "Add clip" card. Returns true when that was
-/// clicked.
-fn pieces_strip(ui: &mut egui::Ui, l: &mut Loaded, colors: &crate::themes::Colors, mode: TrimMode, can_add: bool, short: bool) -> bool {
-    let card = card_size(short);
-    let (head_y, sub_y) = if short { (4.0, 21.0) } else { (8.0, 28.0) };
-    let mut clicked = None;
-    let mut add = false;
-    egui::ScrollArea::horizontal().id_salt("pieces").max_height(card.y + 6.0).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            for (i, piece) in l.pieces.iter().enumerate() {
-                let (rect, resp) = ui.allocate_exact_size(card, Sense::click());
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, i == l.sel, format!("Piece {}", i + 1)));
-                let selected = i == l.sel;
-                let p = ui.painter_at(rect.expand(1.0));
-                let bg = if selected {
-                    colors.timeline_selection.0
-                } else if resp.hovered() {
-                    colors.widget_active.0
-                } else {
-                    colors.widget_hover.0
-                };
-                p.rect_filled(rect, 8.0, bg);
-                if selected {
-                    p.rect_stroke(rect, 8.0, Stroke::new(2.0, colors.accent.0), egui::StrokeKind::Inside);
-                }
-                let probe = &piece.probe;
-                let name = probe.path.file_stem().unwrap_or_default().to_string_lossy().to_string();
-                let text_w = rect.width() - 16.0;
-                let head = super::widgets::one_line(&p, format!("{}  {name}", i + 1), egui::FontId::proportional(12.5), colors.text.0, text_w);
-                let first = piece.first(mode);
-                let sub = format!(
-                    "{}\u{2013}{} · {}",
-                    fmt_clock(probe.time_of(first)),
-                    fmt_clock(probe.time_of(piece.end) + probe.frame_duration()),
-                    fmt_length(piece.seconds(mode))
-                );
-                let sub = super::widgets::one_line(&p, sub, egui::FontId::proportional(11.0), colors.text_dim.0, text_w);
-                let clip = rect.shrink2(vec2(8.0, 0.0));
-                p.with_clip_rect(clip).galley(rect.min + vec2(8.0, head_y), head, colors.text.0);
-                p.with_clip_rect(clip).galley(rect.min + vec2(8.0, sub_y), sub, colors.text_dim.0);
-                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    clicked = Some(i);
-                }
-                ui.add_space(4.0);
-            }
-            // "+ Add clip": a dashed card after the pieces.
-            let (rect, resp) = ui.allocate_exact_size(vec2(ADD_CARD_W, card.y), if can_add { Sense::click() } else { Sense::hover() });
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_add, "Add clip..."));
-            let p = ui.painter_at(rect.expand(1.0));
-            if can_add && resp.hovered() {
-                p.rect_filled(rect, 8.0, colors.widget_hover.0);
-            }
-            let fg = if can_add { colors.text.0 } else { colors.text_dim.0 };
-            let dashes = egui::Shape::dashed_line(
-                &[rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()].map(|q| q + vec2(0.5, 0.5)),
-                Stroke::new(1.0, colors.border.0),
-                5.0,
-                4.0,
-            );
-            p.extend(dashes);
-            p.text(rect.center(), egui::Align2::CENTER_CENTER, "+  Add clip", egui::FontId::proportional(12.5), fg);
-            let resp = resp.on_hover_text("Put another clip after the pieces, to join them");
-            if can_add && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                add = true;
-            }
-        });
-    });
-    if let Some(i) = clicked {
-        l.playing = None;
-        l.select(i, mode);
-    }
-    add
-}
-
-/// The timeline: pictures of the clip, keyframe ticks, the pieces of this
-/// clip (the selected one with two draggable handles) and the playhead.
-/// Click or drag anywhere else to scrub; a click inside another piece
-/// selects it. Flatter in a `short` window.
-fn timeline(ui: &mut egui::Ui, l: &mut Loaded, colors: &crate::themes::Colors, mode: TrimMode, radius: f32, short: bool) {
-    let n = l.probe.frame_count();
-    let last = (n - 1).max(1) as f32;
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if short { 56.0 } else { 70.0 }), Sense::click_and_drag());
-    let track = Rect::from_min_max(pos2(rect.left() + 10.0, rect.top() + 16.0), pos2(rect.right() - 10.0, rect.bottom() - 10.0));
-    let x_of = |f: usize| track.left() + track.width() * (f as f32 / last);
-    let f_of = |x: f32| (((x - track.left()) / track.width()).clamp(0.0, 1.0) * last).round() as usize;
-    let painter = ui.painter_at(rect);
-    let dim = colors.text_dim.0;
-    // The corners of `r`: round where it's at one of the track's ends.
-    let ends = |track: Rect, r: Rect| {
-        let round = radius.min(8.0) as u8;
-        let at = |yes: bool| if yes { round } else { 0 };
-        let (left, right) = (at(r.left() <= track.left()), at(r.right() >= track.right()));
-        egui::CornerRadius { nw: left, sw: left, ne: right, se: right }
-    };
-
-    painter.rect_filled(track, radius.min(8.0), colors.timeline.0);
-    let strip = l.strips.last().filter(|s| Arc::ptr_eq(&s.probe, &l.probe) && !s.thumbs.is_empty());
-    if let Some(strip) = strip {
-        // Pictures side by side, each of the moment it covers; the last one
-        // is cut off at the clip's end.
-        let shape = l.probe.width.max(1) as f32 / l.probe.height.max(1) as f32;
-        let tile = (track.height() * shape).clamp(8.0, track.width().max(8.0));
-        let mut left = track.left();
-        while left < track.right() - 0.5 {
-            let right = (left + tile).min(track.right());
-            let r = Rect::from_min_max(pos2(left, track.top()), pos2(right, track.bottom()));
-            if let Some(t) = strip.near(f_of(r.center().x)) {
-                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(r.width() / tile, 1.0));
-                painter.add(egui::epaint::RectShape::filled(r, ends(track, r), Color32::WHITE).with_texture(t.id(), uv));
-            }
-            left += tile;
-        }
-    }
-    // Outline, so the track stays visible when it's the same color as the
-    // background (OLED black).
-    painter.rect_stroke(track, radius.min(8.0), Stroke::new(1.0, colors.border.0), egui::StrokeKind::Inside);
-    // Time marks along the top: a labelled mark every few seconds, spaced
-    // so the labels never crowd (a 10 s clip: every second; 5 minutes:
-    // every 30 s), and small marks between them.
-    let dur = l.probe.duration();
-    let font = egui::FontId::proportional(10.5);
-    let widest = painter.layout_no_wrap(fmt_mark(dur, dur), font.clone(), dim).size().x;
-    let (major, minor) = mark_steps(f64::from(track.width()) / dur.max(0.001), f64::from(widest) + 28.0);
-    let per_major = (major / minor).round() as u64;
-    let mut i = 0u64;
-    while i as f64 * minor <= dur + 1e-6 {
-        let t = i as f64 * minor;
-        let x = x_of(l.probe.frame_at(t));
-        let is_major = i.is_multiple_of(per_major);
-        let tick = if is_major { 6.0 } else { 3.0 };
-        painter.line_segment([pos2(x, track.top() - tick), pos2(x, track.top())], Stroke::new(1.0, dim));
-        if is_major && i > 0 {
-            let galley = painter.layout_no_wrap(fmt_mark(t, dur), font.clone(), dim);
-            let w = galley.size().x;
-            let left = (x - w / 2.0).clamp(rect.left(), rect.right() - w);
-            painter.galley(pos2(left, rect.top()), galley, dim);
-        }
-        i += 1;
-    }
-    // Keyframes as small ticks at the bottom of the track (left out when
-    // they'd be a solid comb: long clips have one every second).
-    if track.width() / l.probe.keyframes.len().max(1) as f32 >= 6.0 {
-        let tick = if strip.is_some() { Color32::from_white_alpha(150) } else { dim };
-        for &k in &l.probe.keyframes {
-            let x = x_of(k);
-            painter.line_segment([pos2(x, track.bottom() - 5.0), pos2(x, track.bottom())], Stroke::new(1.0, tick));
-        }
-    }
-
-    // The other pieces of this clip, dimmer, numbered when there are several.
-    let several = l.pieces.len() > 1;
-    // Where the pictures stay (the pieces); the rest of the track is washed
-    // out, the more so as it isn't saved.
-    let mut kept: Vec<(f32, f32)> = Vec::new();
-    for (i, piece) in l.pieces.iter().enumerate() {
-        if i == l.sel || !Arc::ptr_eq(&piece.probe, &l.probe) {
-            continue;
-        }
-        let r = Rect::from_min_max(pos2(x_of(piece.first(mode)), track.top()), pos2(x_of(piece.end), track.bottom()));
-        if strip.is_some() {
-            kept.push((r.left(), r.right()));
-            painter.rect_filled(r, 0.0, colors.timeline.0.gamma_multiply(0.35));
-        } else {
-            painter.rect_filled(r, 0.0, colors.timeline_selection.0.gamma_multiply(0.45));
-        }
-        piece_number(&painter, r.left_top() + vec2(3.0, 2.0), i + 1, if strip.is_some() { None } else { Some(dim) });
-    }
-    let piece = l.piece().clone();
-    let eff = piece.first(mode);
-    let sel = Rect::from_min_max(pos2(x_of(eff), track.top()), pos2(x_of(piece.end), track.bottom()));
-    if strip.is_some() {
-        kept.push((sel.left(), sel.right()));
-        for (left, right) in gaps(track.left(), track.right(), kept) {
-            let r = Rect::from_min_max(pos2(left, track.top()), pos2(right, track.bottom()));
-            painter.rect_filled(r, ends(track, r), colors.timeline.0.gamma_multiply(0.75));
-        }
-        painter.rect_stroke(sel, 0.0, Stroke::new(2.0, colors.accent.0), egui::StrokeKind::Inside);
-    } else {
-        painter.rect_filled(sel, 0.0, colors.timeline_selection.0);
-    }
-    if several {
-        piece_number(&painter, sel.left_top() + vec2(6.0, 3.0), l.sel + 1, if strip.is_some() { None } else { Some(colors.text.0) });
-    }
-    if mode == TrimMode::Fast && eff != piece.start {
-        // Where the handle was dragged to, before snapping.
-        let x = x_of(piece.start);
-        painter.line_segment([pos2(x, track.top()), pos2(x, track.bottom())], Stroke::new(1.0, colors.accent.0.gamma_multiply(0.5)));
-    }
-    for f in [eff, piece.end] {
-        let handle = Rect::from_center_size(pos2(x_of(f), track.center().y), vec2(8.0, track.height() + 8.0));
-        painter.rect_filled(handle, 3.0, colors.accent.0);
-        for dy in [-4.0, 0.0, 4.0] {
-            let y = handle.center().y + dy;
-            painter.line_segment([pos2(handle.left() + 2.0, y), pos2(handle.right() - 2.0, y)], Stroke::new(1.0, colors.accent_text.0));
-        }
-    }
-    let px = x_of(l.playhead);
-    painter.line_segment([pos2(px, track.top() - 4.0), pos2(px, rect.bottom())], Stroke::new(2.0, colors.playhead.0));
-    painter.add(egui::Shape::convex_polygon(
-        vec![pos2(px - 5.0, track.top() - 9.0), pos2(px + 5.0, track.top() - 9.0), pos2(px, track.top() - 3.0)],
-        colors.playhead.0,
-        Stroke::NONE,
-    ));
-
-    // ---- interaction ----
-    let near = |p: Pos2, f: usize| (p.x - x_of(f)).abs() <= 8.0;
-    if let Some(p) = resp.hover_pos() {
-        if near(p, eff) || near(p, piece.end) {
-            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-        }
-    }
-    if resp.drag_started() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            let drag = if near(p, piece.end) {
-                Drag::End
-            } else if near(p, eff) {
-                Drag::Start
-            } else {
-                Drag::Playhead
-            };
-            if drag != Drag::Playhead {
-                l.drag_before = Some(l.snapshot());
-            }
-            l.drag = Some(drag);
-            l.playing = None;
-        }
-    }
-    if let (Some(drag), Some(p)) = (l.drag, resp.interact_pointer_pos()) {
-        let f = f_of(p.x);
-        match drag {
-            Drag::Start => {
-                l.set_start(f);
-                l.playhead = l.piece().first(mode);
-            }
-            Drag::End => {
-                l.set_end(f);
-                l.playhead = l.piece().end;
-            }
-            Drag::Playhead => l.playhead = f,
-        }
-    }
-    if resp.drag_stopped() {
-        l.drag = None;
-        if let Some(before) = l.drag_before.take() {
-            l.record(before); // the whole drag is one undo step
-        }
-    }
-    if resp.clicked() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            let f = f_of(p.x);
-            let in_selected = (eff..=piece.end).contains(&f);
-            let other = l
-                .pieces
-                .iter()
-                .enumerate()
-                .find(|(i, q)| *i != l.sel && Arc::ptr_eq(&q.probe, &l.probe) && (q.first(mode)..=q.end).contains(&f))
-                .map(|(i, _)| i);
-            if let (false, Some(i)) = (in_selected, other) {
-                l.sel = i; // same clip: no preview change needed
-            }
-            stop_and_seek(l, f);
-        }
-    }
-    if let Some(p) = resp.hover_pos() {
-        let f = f_of(p.x);
-        resp.on_hover_text_at_pointer(fmt_time(l.probe.time_of(f)));
-    }
-}
-
 /// A piece's number on the timeline; on pictures (no `color`) white on a
 /// dark patch, readable whatever is behind it.
 fn piece_number(painter: &egui::Painter, at: Pos2, n: usize, color: Option<Color32>) {
@@ -2181,6 +1997,1010 @@ fn gaps(from: f32, to: f32, mut taken: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
         out.push((at, to));
     }
     out
+}
+
+// ---- the editor's rows ---------------------------------------------------------------
+
+/// Heights of the rows under the video.
+const PLAYER_H: f32 = 56.0;
+const TOOLS_H: f32 = 48.0;
+const RULER_H: f32 = 26.0;
+const STRIP_H: f32 = 58.0;
+const ROW_H: f32 = 40.0;
+/// The column of names and volumes left of the timeline.
+const LABEL_W: f32 = 280.0;
+/// Pixels per bar of a sound picture.
+const WAVE_STEP: f32 = 2.0;
+
+/// Under the video: the time on the left, play with skip back / forward in
+/// the middle, the preview's volume and full screen on the right. True when
+/// full screen was asked for.
+fn player_row(ui: &mut egui::Ui, row: Rect, l: &mut Loaded, mode: TrimMode, theme: &Theme, volume: &mut f32, unmuted: &mut f32) -> bool {
+    let c = &theme.colors;
+    let p = ui.painter().clone();
+    let cy = row.center().y;
+
+    // "00:12.345 / 02:01.000": where the playhead is in this clip.
+    let font = egui::FontId::monospace(theme.fonts.mono.max(13.0));
+    let now = p.layout_no_wrap(fmt_time(l.probe.time_of(l.playhead)), font.clone(), c.text.0);
+    let total = p.layout_no_wrap(format!(" / {}", fmt_time(l.probe.duration())), font, c.text_dim.0);
+    let now_w = now.size().x;
+    p.galley(pos2(row.left() + 2.0, cy - now.size().y / 2.0), now, c.text.0);
+    p.galley(pos2(row.left() + 2.0 + now_w, cy - total.size().y / 2.0), total, c.text_dim.0);
+
+    // Play, round and bright, between skip back and skip forward.
+    let several = l.pieces.len() > 1;
+    let play = Rect::from_center_size(pos2(row.center().x, cy), vec2(40.0, 40.0));
+    let pr = ui.interact(play, egui::Id::unique("editor-play"), Sense::click());
+    let playing = l.playing.is_some();
+    pr.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, if playing { "Pause" } else { "Play" }));
+    let fill = if pr.is_pointer_button_down_on() { c.text.0.gamma_multiply(0.8) } else if pr.hovered() { c.text.0 } else { c.text.0.gamma_multiply(0.92) };
+    p.circle_filled(play.center(), 19.0, fill);
+    if playing {
+        icon_pause(&p, play.shrink(13.0), c.background.0);
+    } else {
+        icon_play(&p, play.shrink(12.5).translate(vec2(1.5, 0.0)), c.background.0);
+    }
+    let tip = if several { "Play / pause (Space). Plays through the pieces in order." } else { "Play / pause (Space)" };
+    if pr.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        toggle_play(l, mode);
+    }
+    let back = Rect::from_center_size(pos2(play.left() - 28.0, cy), vec2(34.0, 34.0));
+    if tool_at(ui, back, "editor-skip-back", &icon_skip_back, true, "To the piece's start, or the piece before (Home)", c).clicked() {
+        let first = l.piece().first(mode);
+        if l.playhead <= first && l.sel > 0 {
+            l.playing = None;
+            l.select(l.sel - 1, mode);
+        } else {
+            stop_and_seek(l, first);
+        }
+    }
+    let fwd = Rect::from_center_size(pos2(play.right() + 28.0, cy), vec2(34.0, 34.0));
+    if tool_at(ui, fwd, "editor-skip-fwd", &icon_skip_fwd, true, "To the piece's end, or the next piece (End)", c).clicked() {
+        let end = l.piece().end;
+        if l.playhead >= end && l.sel + 1 < l.pieces.len() {
+            l.playing = None;
+            l.select(l.sel + 1, mode);
+        } else {
+            stop_and_seek(l, end);
+        }
+    }
+
+    // Full screen at the right edge; the speaker before it, with a volume
+    // slider while the mouse is near.
+    let full = Rect::from_center_size(pos2(row.right() - 18.0, cy), vec2(34.0, 34.0));
+    let go_full = tool_at(ui, full, "editor-full", &icon_expand, true, "Full screen (F, or double-click the video)", c).clicked();
+    if l.probe.audio_tracks > 0 {
+        let spk = Rect::from_center_size(pos2(full.left() - 22.0, cy), vec2(34.0, 34.0));
+        let slider = Rect::from_min_max(pos2(spk.left() - 96.0, cy - 9.0), pos2(spk.left() - 4.0, cy + 9.0));
+        let id = egui::Id::unique("editor-preview-volume");
+        let near = ui.ctx().is_being_dragged(id) || ui.rect_contains_pointer(slider.union(spk).expand(6.0));
+        let muted = *volume <= 0.0;
+        let tip = if muted { "Unmute the preview" } else { "Mute the preview (the saved clip keeps its sound)" };
+        let s = tool_at(ui, spk, "editor-mute", &|p: &egui::Painter, r: Rect, col: Color32| icon_speaker(p, r.shrink(1.0), col, muted), true, tip, c);
+        if s.clicked() {
+            *volume = if *volume > 0.0 {
+                *unmuted = *volume;
+                0.0
+            } else {
+                unmuted.max(0.1)
+            };
+        }
+        if near {
+            let mut v = *volume;
+            let r = level_slider(ui, slider, id, &mut v, 1.0, c.text.0, c);
+            if r.changed() {
+                *volume = v;
+            }
+            r.on_hover_text(format!("Preview volume {:.0} % (doesn't change the clip)", v * 100.0));
+        }
+    }
+    go_full
+}
+
+/// A sound track of the edit, with its volume in the saved clip.
+#[derive(Clone, PartialEq)]
+enum Track {
+    /// All of the clip's sound.
+    All,
+    Mic,
+    /// The PC's sound, in clips recorded before apps had tracks.
+    Pc,
+    App(String),
+}
+
+impl Track {
+    fn volume(&self, mix: &Mix) -> f32 {
+        match self {
+            Track::All => mix.clip,
+            Track::Mic => mix.mic,
+            Track::Pc => mix.pc,
+            Track::App(name) => mix.app(name),
+        }
+    }
+
+    fn set_volume(&self, mix: &mut Mix, v: f32) {
+        match self {
+            Track::All => mix.clip = v,
+            Track::Mic => mix.mic = v,
+            Track::Pc => mix.pc = v,
+            Track::App(name) => *mix.app_mut(name) = v,
+        }
+    }
+
+    /// Which of `probe`'s sound tracks this is (None: the clip has no such
+    /// track).
+    fn index_in(&self, probe: &ClipProbe) -> Option<usize> {
+        match self {
+            Track::All => (probe.audio_tracks > 0).then_some(0),
+            Track::Pc => probe.separate_audio.then_some(1),
+            Track::Mic => probe.separate_audio.then_some(2),
+            Track::App(name) => probe.apps().iter().position(|a| a == name).map(|i| crate::audio::TRACK_NAMES.len() + i),
+        }
+    }
+}
+
+/// A row under the timeline: a track, its name, its badge and color.
+struct Row {
+    track: Track,
+    name: String,
+    letter: String,
+    color: Color32,
+}
+
+/// The rows for the edit's clips: your voice, then each app (in the order
+/// the pieces have them), then the PC sound of older clips. None for clips
+/// recorded with all their sound on one track.
+fn track_rows(pieces: &[Piece], dark: bool) -> Vec<Row> {
+    let mut rows = Vec::new();
+    if !pieces.iter().any(|p| p.probe.separate_audio) {
+        return rows;
+    }
+    let hex = |light: u32, dark_: u32| {
+        let v = if dark { dark_ } else { light };
+        Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+    };
+    // (light theme, dark theme)
+    const APPS: [(u32, u32); 6] = [(0x0284c7, 0x38bdf8), (0xd97706, 0xfbbf24), (0xdb2777, 0xf472b6), (0x7c3aed, 0xa78bfa), (0x0d9488, 0x2dd4bf), (0xea580c, 0xfb923c)];
+    rows.push(Row { track: Track::Mic, name: "Microphone".into(), letter: "M".into(), color: hex(0x16a34a, 0x4ade80) });
+    let mut apps: Vec<&str> = Vec::new();
+    for p in pieces {
+        for a in p.probe.apps() {
+            if !apps.contains(&a.as_str()) {
+                apps.push(a);
+            }
+        }
+    }
+    // "Other apps" last, also when a later clip brings more apps.
+    apps.sort_by_key(|a| *a == crate::audio::OTHER_APPS);
+    let mut i = 0;
+    for name in &apps {
+        let (letter, color) = if *name == crate::audio::OTHER_APPS {
+            ("+".to_string(), hex(0x6b7280, 0x9ca3af))
+        } else {
+            let (l, d) = APPS[i % APPS.len()];
+            i += 1;
+            (name.chars().next().unwrap_or('?').to_uppercase().to_string(), hex(l, d))
+        };
+        rows.push(Row { track: Track::App(name.to_string()), name: name.to_string(), letter, color });
+    }
+    if pieces.iter().any(|p| p.probe.separate_audio && p.probe.apps().is_empty()) {
+        let name = if apps.is_empty() { "PC sound" } else { "PC sound (older clips)" };
+        rows.push(Row { track: Track::Pc, name: name.into(), letter: "P".into(), color: hex(0x64748b, 0x94a3b8) });
+    }
+    rows
+}
+
+/// A row's label left of the timeline: its badge, its name, its volume in
+/// the saved clip (a slider and the percentage), or "No sound".
+fn track_label(ui: &mut egui::Ui, rect: Rect, theme: &Theme, row: &Row, all: bool, icons: &mut Icons, value: Option<&mut f32>) {
+    let c = &theme.colors;
+    let p = ui.painter().clone();
+    let cy = rect.center().y;
+    let badge = Rect::from_min_size(pos2(rect.left() + 2.0, cy - 11.0), vec2(22.0, 22.0));
+    if all {
+        p.rect_filled(badge, 6.0, c.widget_active.0);
+        p.text(badge.center(), egui::Align2::CENTER_CENTER, "\u{03a3}", egui::FontId::proportional(14.0), c.text.0);
+    } else {
+        row_icon(ui, &p, badge, row, icons, theme);
+    }
+    const PCT_W: f32 = 38.0;
+    let slider_w = ((rect.width() - 30.0) * 0.32).clamp(56.0, 84.0);
+    let pct_right = rect.right() - 12.0;
+    let slider = Rect::from_min_max(pos2(pct_right - PCT_W - 6.0 - slider_w, cy - 9.0), pos2(pct_right - PCT_W - 6.0, cy + 9.0));
+    let name_x = badge.right() + 9.0;
+    let name_w = (slider.left() - 10.0 - name_x).max(10.0);
+    let g = super::widgets::one_line(&p, row.name.clone(), egui::FontId::proportional(theme.fonts.body), c.text.0, name_w);
+    let name_rect = Rect::from_min_size(pos2(name_x, cy - g.size().y / 2.0), g.size());
+    p.galley(name_rect.min, g, c.text.0);
+    ui.interact(name_rect, egui::Id::unique(("editor-track-name", &row.name)), Sense::hover()).on_hover_text(&row.name);
+    match value {
+        Some(v) => {
+            let id = egui::Id::unique(("editor-volume", &row.name));
+            let color = if all { c.text.0 } else { row.color };
+            let r = level_slider(ui, slider, id, v, Mix::MAX, color, c);
+            let tip = if all {
+                "How loud all of the clip's sound is in the saved clip. Double-click: as recorded.".to_string()
+            } else {
+                format!("How loud {} is in the saved clip. Double-click: as recorded.", row.name)
+            };
+            r.on_hover_text(tip);
+            let pct = format!("{:.0}%", *v * 100.0);
+            let color = if *v > 1.0 { c.warning.0 } else { c.text_dim.0 };
+            p.text(pos2(pct_right, cy), egui::Align2::RIGHT_CENTER, pct, egui::FontId::proportional(theme.fonts.small.max(12.0)), color);
+        }
+        None => {
+            p.text(pos2(slider.left(), cy), egui::Align2::LEFT_CENTER, "No sound", egui::FontId::proportional(theme.fonts.small.max(12.0)), c.text_dim.0);
+        }
+    }
+}
+
+/// A row's icon: the app's own (saved by the recorder when it captured
+/// the app), else its initial on the row's color; a microphone for your
+/// voice, a grid for other apps, a speaker for the PC sound.
+fn row_icon(ui: &egui::Ui, p: &egui::Painter, badge: Rect, row: &Row, icons: &mut Icons, theme: &Theme) {
+    let c = &theme.colors;
+    let letter = |p: &egui::Painter| {
+        p.rect_filled(badge, 6.0, row.color);
+        let ink = if theme.dark { Color32::from_black_alpha(220) } else { Color32::WHITE };
+        p.text(badge.center(), egui::Align2::CENTER_CENTER, &row.letter, egui::FontId::new(12.5, crate::themes::brand_bold_family()), ink);
+    };
+    match &row.track {
+        Track::App(name) if name == crate::audio::OTHER_APPS => {
+            let s = badge.shrink(4.0);
+            let cell = (s.width() - 2.0) / 2.0;
+            for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                let min = s.min + vec2(x * (cell + 2.0), y * (cell + 2.0));
+                p.rect_filled(Rect::from_min_size(min, vec2(cell, cell)), 2.0, row.color);
+            }
+        }
+        Track::App(name) => {
+            match app_icon(ui.ctx(), icons, name) {
+                Some((t, _)) => {
+                    p.image(t.id(), badge, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                }
+                None => letter(p),
+            }
+        }
+        Track::Mic => {
+            // A microphone: capsule, cradle, stand.
+            let u = badge.width() / 20.0;
+            let at = |x: f32, y: f32| badge.center() + vec2(x, y) * u;
+            let stroke = Stroke::new(1.8 * u.max(0.75), row.color);
+            p.rect_filled(Rect::from_min_max(at(-3.5, -9.0), at(3.5, 3.0)), 3.5 * u, row.color);
+            let cradle: Vec<Pos2> = (0..=12).map(|i| std::f32::consts::PI * i as f32 / 12.0).map(|a| at(-6.5 * a.cos(), 6.5 * a.sin() - 0.5)).collect();
+            p.add(egui::Shape::line(cradle, stroke));
+            p.line_segment([at(0.0, 6.0), at(0.0, 9.5)], stroke);
+        }
+        Track::Pc => super::chrome::paint_icon(p, badge, super::chrome::Icon::Sound, c.text_dim.0),
+        Track::All => letter(p),
+    }
+}
+
+/// `name`'s icon as saved by the recorder (loaded once).
+fn app_icon<'a>(ctx: &egui::Context, icons: &'a mut Icons, name: &str) -> Option<&'a (TextureHandle, Option<Color32>)> {
+    icons
+        .entry(name.to_string())
+        .or_insert_with(|| {
+            let (w, h, rgba) = read_icon(&crate::audio::icons::path_for(name))?;
+            let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            Some((ctx.load_texture(format!("app-icon-{name}"), img, TextureOptions::LINEAR), icon_color(&rgba)))
+        })
+        .as_ref()
+}
+
+/// The color an icon (RGBA pixels) mostly is, from its colorful pixels;
+/// None when it's mostly gray, white or black.
+fn icon_color(rgba: &[u8]) -> Option<Color32> {
+    let (mut sum, mut weight, mut opaque) = ([0.0f32; 3], 0.0f32, 0usize);
+    for px in rgba.as_chunks::<4>().0.iter().filter(|px| px[3] > 128) {
+        opaque += 1;
+        let [r, g, b] = [px[0], px[1], px[2]].map(|v| f32::from(v) / 255.0);
+        let max = r.max(g).max(b);
+        let sat = if max > 0.0 { (max - r.min(g).min(b)) / max } else { 0.0 };
+        let w = sat * sat * max;
+        for (s, v) in sum.iter_mut().zip([r, g, b]) {
+            *s += w * v;
+        }
+        weight += w;
+    }
+    if opaque == 0 || weight < 0.08 * opaque as f32 {
+        return None;
+    }
+    let [r, g, b] = sum.map(|s| s / weight);
+    Some(Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8))
+}
+
+/// An icon's color made to read on the theme: bright enough on a dark
+/// one, dark enough on a light one.
+fn for_theme(color: Color32, dark: bool) -> Color32 {
+    let max = color.r().max(color.g()).max(color.b()).max(1) as f32;
+    let target = if dark { max.max(215.0) } else { max.min(185.0) };
+    let k = target / max;
+    let f = |v: u8| (f32::from(v) * k).round().min(255.0) as u8;
+    Color32::from_rgb(f(color.r()), f(color.g()), f(color.b()))
+}
+
+/// A saved app icon (a small RGBA PNG).
+fn read_icon(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).ok()?));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    (info.color_type == png::ColorType::Rgba && info.width <= 256 && info.height <= 256)
+        .then(|| (info.width, info.height, buf[..(info.width * info.height * 4) as usize].to_vec()))
+}
+
+/// A thin slider from 0 to `max` (a mark at 1 = 100 %, which it snaps to;
+/// double-click: back to 100 %).
+fn level_slider(ui: &mut egui::Ui, rect: Rect, id: egui::Id, value: &mut f32, max: f32, color: Color32, c: &Colors) -> egui::Response {
+    let mut resp = ui.interact(rect, id, Sense::click_and_drag());
+    resp.widget_info(|| egui::WidgetInfo::slider(true, f64::from(*value) * 100.0, "Volume"));
+    let rail = Rect::from_min_max(pos2(rect.left() + 6.0, rect.center().y - 2.0), pos2(rect.right() - 6.0, rect.center().y + 2.0));
+    if let Some(at) = resp.interact_pointer_pos().filter(|_| resp.is_pointer_button_down_on() || resp.dragged()) {
+        let t = ((at.x - rail.left()) / rail.width()).clamp(0.0, 1.0);
+        let mut v = (t * max * 100.0).round() / 100.0;
+        if max > 1.0 && (v - 1.0).abs() < 0.04 * max {
+            v = 1.0;
+        }
+        if v != *value {
+            *value = v;
+            resp.mark_changed();
+        }
+    }
+    if resp.double_clicked() && *value != 1.0 {
+        *value = 1.0;
+        resp.mark_changed();
+    }
+    let p = ui.painter();
+    p.rect_filled(rail, 2.0, rail_color(c));
+    let x = rail.left() + rail.width() * (*value / max).clamp(0.0, 1.0);
+    p.rect_filled(Rect::from_min_max(rail.min, pos2(x, rail.bottom())), 2.0, color);
+    if max > 1.0 {
+        let mark = rail.left() + rail.width() / max;
+        p.line_segment([pos2(mark, rail.top() - 3.0), pos2(mark, rail.bottom() + 3.0)], Stroke::new(1.0, c.text_dim.0.gamma_multiply(0.7)));
+    }
+    let hot = resp.hovered() || resp.dragged();
+    p.circle(pos2(x, rail.center().y), if hot { 7.0 } else { 6.0 }, Color32::WHITE, Stroke::new(1.0, c.border.0));
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Runs `add` in a row laid over `rect` (space already taken), without
+/// moving the ui's cursor (a scope would: an empty one even moves it up to
+/// the row's middle). The space the row's widgets used.
+fn overlay(ui: &mut egui::Ui, rect: Rect, rtl: bool, salt: &str, add: impl FnOnce(&mut egui::Ui)) -> Rect {
+    let layout = if rtl { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt(salt).max_rect(rect).layout(layout));
+    add(&mut child);
+    child.min_rect()
+}
+
+fn rail_color(c: &Colors) -> Color32 {
+    c.widget_active.0
+}
+
+/// The time marks over the timeline ("0:00 ... 2:00"). Click or drag here
+/// to move the playhead (playback goes on from there after a click).
+fn ruler_ui(ui: &mut egui::Ui, rect: Rect, l: &mut Loaded, mode: TrimMode, c: &Colors) {
+    let last = (l.probe.frame_count() - 1).max(1) as f32;
+    let x_of = |f: usize| rect.left() + rect.width() * (f as f32 / last);
+    let f_of = |x: f32| (((x - rect.left()) / rect.width()).clamp(0.0, 1.0) * last).round() as usize;
+    let resp = ui.interact(rect.expand2(vec2(4.0, 0.0)), egui::Id::unique("editor-ruler"), Sense::click_and_drag());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "Time"));
+    let painter = ui.painter_at(rect.expand2(vec2(8.0, 0.0)));
+    let dur = l.probe.duration();
+    let font = egui::FontId::proportional(11.0);
+    let widest = painter.layout_no_wrap(fmt_mark(dur, dur), font.clone(), c.text_dim.0).size().x;
+    let (major, minor) = mark_steps(f64::from(rect.width()) / dur.max(0.001), f64::from(widest) + 28.0);
+    let per_major = (major / minor).round() as u64;
+    let mut i = 0u64;
+    while i as f64 * minor <= dur + 1e-6 {
+        let t = i as f64 * minor;
+        let x = x_of(l.probe.frame_at(t));
+        let big = i.is_multiple_of(per_major);
+        let h = if big { 7.0 } else { 4.0 };
+        let tick = c.text_dim.0.gamma_multiply(if big { 0.9 } else { 0.55 });
+        painter.line_segment([pos2(x, rect.bottom() - h), pos2(x, rect.bottom())], Stroke::new(1.0, tick));
+        if big {
+            let g = painter.layout_no_wrap(fmt_mark(t, dur), font.clone(), c.text_dim.0);
+            let left = (x - g.size().x / 2.0).clamp(rect.left(), rect.right() - g.size().x);
+            painter.galley(pos2(left, rect.top() + 2.0), g, c.text_dim.0);
+        }
+        i += 1;
+    }
+
+    // Pressed: the playhead follows the mouse (paused meanwhile); let go:
+    // the piece there is selected and playback goes on if it was playing.
+    if resp.is_pointer_button_down_on() || resp.dragged() {
+        if l.scrub_resume.is_none() {
+            l.scrub_resume = Some(l.playing.is_some());
+            l.playing = None;
+        }
+        if let Some(p) = resp.interact_pointer_pos() {
+            l.playhead = f_of(p.x);
+        }
+    } else if let Some(resume) = l.scrub_resume.take() {
+        if let Some(i) = piece_at(l, l.playhead, mode) {
+            l.sel = i; // a piece of the same clip: the preview stays
+        }
+        if resume {
+            toggle_play(l, mode);
+        }
+    } else if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
+        // A click quicker than a frame.
+        let playing = l.playing.is_some();
+        l.playing = None;
+        l.playhead = f_of(p.x);
+        if let Some(i) = piece_at(l, l.playhead, mode) {
+            l.sel = i;
+        }
+        if playing {
+            toggle_play(l, mode);
+        }
+    }
+    if let Some(p) = resp.hover_pos() {
+        let t = l.probe.time_of(f_of(p.x));
+        resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text_at_pointer(fmt_time(t));
+    }
+}
+
+/// The piece of the shown clip that has frame `f` (the selected one first).
+fn piece_at(l: &Loaded, f: usize, mode: TrimMode) -> Option<usize> {
+    let has = |q: &Piece| Arc::ptr_eq(&q.probe, &l.probe) && (q.first(mode)..=q.end).contains(&f);
+    if has(l.piece()) {
+        return Some(l.sel);
+    }
+    l.pieces.iter().position(has)
+}
+
+/// The timeline's pictures of the clip with the selected piece framed and
+/// its two handles: drag a handle to trim (the video follows it). A click
+/// selects the piece under it; it never moves the playhead.
+fn strip_ui(ui: &mut egui::Ui, track: Rect, l: &mut Loaded, c: &Colors, mode: TrimMode) {
+    let last = (l.probe.frame_count() - 1).max(1) as f32;
+    let x_of = |f: usize| track.left() + track.width() * (f as f32 / last);
+    let f_of = |x: f32| (((x - track.left()) / track.width()).clamp(0.0, 1.0) * last).round() as usize;
+    let resp = ui.interact(track.expand2(vec2(6.0, 0.0)), egui::Id::unique("editor-strip"), Sense::click_and_drag());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "Trim"));
+    let painter = ui.painter_at(track.expand2(vec2(8.0, 2.0)));
+    const R: f32 = 8.0;
+    let ends = |r: Rect| {
+        let at = |yes: bool| if yes { R as u8 } else { 0 };
+        let (left, right) = (at(r.left() <= track.left() + 0.5), at(r.right() >= track.right() - 0.5));
+        egui::CornerRadius { nw: left, sw: left, ne: right, se: right }
+    };
+
+    painter.rect_filled(track, R, c.timeline.0);
+    let strip = l.strips.last().filter(|s| Arc::ptr_eq(&s.probe, &l.probe) && !s.thumbs.is_empty());
+    if let Some(strip) = strip {
+        // Pictures side by side, each of the moment it covers; the last one
+        // is cut off at the clip's end.
+        let shape = l.probe.width.max(1) as f32 / l.probe.height.max(1) as f32;
+        let tile = (track.height() * shape).clamp(8.0, track.width().max(8.0));
+        let mut left = track.left();
+        while left < track.right() - 0.5 {
+            let right = (left + tile).min(track.right());
+            let r = Rect::from_min_max(pos2(left, track.top()), pos2(right, track.bottom()));
+            if let Some(t) = strip.near(f_of(r.center().x)) {
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(r.width() / tile, 1.0));
+                painter.add(egui::epaint::RectShape::filled(r, ends(r), Color32::WHITE).with_texture(t.id(), uv));
+            }
+            left += tile;
+        }
+    }
+    // Keyframes as small ticks at the bottom (left out when they'd be a
+    // solid comb: long clips have one every second).
+    if track.width() / l.probe.keyframes.len().max(1) as f32 >= 6.0 {
+        let tick = if strip.is_some() { Color32::from_white_alpha(150) } else { c.text_dim.0 };
+        for &k in &l.probe.keyframes {
+            let x = x_of(k);
+            painter.line_segment([pos2(x, track.bottom() - 5.0), pos2(x, track.bottom())], Stroke::new(1.0, tick));
+        }
+    }
+
+    // What isn't saved is washed out; other pieces of this clip show a
+    // little less so, numbered when there are several.
+    let several = l.pieces.len() > 1;
+    let piece = l.piece().clone();
+    let sel = Rect::from_min_max(pos2(x_of(piece.start), track.top()), pos2(x_of(piece.end), track.bottom()));
+    let mut kept = vec![(sel.left(), sel.right())];
+    for (i, q) in l.pieces.iter().enumerate() {
+        if i == l.sel || !Arc::ptr_eq(&q.probe, &l.probe) {
+            continue;
+        }
+        let r = Rect::from_min_max(pos2(x_of(q.first(mode)), track.top()), pos2(x_of(q.end), track.bottom()));
+        kept.push((r.left(), r.right()));
+        painter.rect_filled(r, ends(r), if strip.is_some() { c.timeline.0.gamma_multiply(0.35) } else { c.timeline_selection.0.gamma_multiply(0.45) });
+        painter.rect_stroke(r, ends(r), Stroke::new(1.0, c.accent.0.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+        piece_number(&painter, r.left_top() + vec2(3.0, 2.0), i + 1, if strip.is_some() { None } else { Some(c.text_dim.0) });
+    }
+    for (left, right) in gaps(track.left(), track.right(), kept) {
+        let r = Rect::from_min_max(pos2(left, track.top()), pos2(right, track.bottom()));
+        painter.rect_filled(r, ends(r), if strip.is_some() { c.timeline.0.gamma_multiply(0.78) } else { Color32::TRANSPARENT });
+    }
+    if strip.is_none() {
+        painter.rect_filled(sel, ends(sel), c.timeline_selection.0);
+    }
+    painter.rect_stroke(track, R, Stroke::new(1.0, c.border.0), egui::StrokeKind::Inside);
+    painter.rect_stroke(sel, 4.0, Stroke::new(2.0, c.accent.0), egui::StrokeKind::Inside);
+    let eff = piece.first(mode);
+    if eff != piece.start {
+        // Fast mode starts at the keyframe before the handle.
+        let x = x_of(eff);
+        let dashes = egui::Shape::dashed_line(&[pos2(x, track.top()), pos2(x, track.bottom())], Stroke::new(1.5, c.accent.0), 3.0, 3.0);
+        painter.extend(dashes);
+    }
+    if several {
+        piece_number(&painter, sel.left_top() + vec2(9.0, 3.0), l.sel + 1, if strip.is_some() { None } else { Some(c.text.0) });
+    }
+    let hovering = resp.hover_pos();
+    let near = |p: Pos2, f: usize| (p.x - x_of(f)).abs() <= 10.0;
+    for (f, which) in [(piece.start, Drag::Start), (piece.end, Drag::End)] {
+        let x = x_of(f).clamp(track.left() + 5.0, track.right() - 5.0);
+        let handle = Rect::from_center_size(pos2(x, track.center().y), vec2(10.0, track.height() + 6.0));
+        let hot = l.drag == Some(which) || (l.drag.is_none() && hovering.is_some_and(|p| near(p, f)));
+        painter.rect_filled(handle.expand(if hot { 1.0 } else { 0.0 }), 4.0, c.accent.0);
+        for dx in [-1.5, 1.5] {
+            let gx = handle.center().x + dx;
+            painter.line_segment([pos2(gx, handle.center().y - 6.0), pos2(gx, handle.center().y + 6.0)], Stroke::new(1.0, c.accent_text.0));
+        }
+    }
+
+    // ---- the mouse ----
+    if let Some(p) = hovering {
+        if l.drag.is_some() || near(p, piece.start) || near(p, piece.end) {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
+    }
+    if resp.drag_started() {
+        // Where the button went down: a drag starts a few pixels later.
+        if let Some(p) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
+            let drag = if near(p, piece.end) && (p.x >= x_of(piece.end) || !near(p, piece.start)) {
+                Some(Drag::End)
+            } else if near(p, piece.start) {
+                Some(Drag::Start)
+            } else {
+                None
+            };
+            if drag.is_some() {
+                l.drag_before = Some(l.snapshot());
+                l.playing = None;
+            }
+            l.drag = drag;
+        }
+    }
+    if let (Some(drag), Some(p)) = (l.drag, resp.interact_pointer_pos()) {
+        // The video shows the frame at the handle.
+        let f = f_of(p.x);
+        match drag {
+            Drag::Start => {
+                l.set_start(f);
+                l.playhead = l.piece().start;
+            }
+            Drag::End => {
+                l.set_end(f);
+                l.playhead = l.piece().end;
+            }
+        }
+    }
+    if resp.drag_stopped() {
+        l.drag = None;
+        if let Some(before) = l.drag_before.take() {
+            l.record(before); // the whole drag is one undo step
+        }
+    }
+    if resp.clicked() {
+        if let Some(i) = resp.interact_pointer_pos().and_then(|p| piece_at(l, f_of(p.x), mode)) {
+            l.sel = i; // a piece of the same clip: the preview stays
+        }
+    }
+    if l.drag.is_none() && hovering.is_some_and(|p| near(p, piece.start) || near(p, piece.end)) {
+        resp.on_hover_text("Drag to trim");
+    }
+}
+
+/// The x ranges of `track_x` the edit keeps of the shown clip.
+fn kept_ranges(l: &Loaded, mode: TrimMode, track_x: egui::Rangef) -> Vec<(f32, f32)> {
+    let last = (l.probe.frame_count() - 1).max(1) as f32;
+    let x_of = |f: usize| track_x.min + track_x.span() * (f as f32 / last);
+    l.pieces.iter().filter(|p| Arc::ptr_eq(&p.probe, &l.probe)).map(|p| (x_of(p.first(mode)), x_of(p.end))).collect()
+}
+
+/// One bar height (0..=1) per [`WAVE_STEP`] px of a timeline `width` px
+/// wide over all of `probe`, from a track's `levels` at `gain`, with `top`
+/// (a height as `waves::height_of` gives it) as the full height; -1 where
+/// the levels haven't been read yet.
+fn wave_heights(levels: &[u8], probe: &ClipProbe, width: f32, gain: f32, top: f32) -> Vec<f32> {
+    let cols = (width / WAVE_STEP).floor().max(1.0) as usize;
+    let dur = probe.duration().max(1e-6);
+    let per = crate::trimmer::waves::PER_SECOND;
+    (0..cols)
+        .map(|i| {
+            let t0 = (dur * i as f64 / cols as f64 + probe.video_offset).max(0.0);
+            let t1 = (dur * (i + 1) as f64 / cols as f64 + probe.video_offset).max(0.0);
+            let a = (t0 * per).floor() as usize;
+            let b = ((t1 * per).ceil() as usize).max(a + 1);
+            match levels.get(a..b.min(levels.len())).and_then(|s| s.iter().max().copied()) {
+                Some(peak) => (crate::trimmer::waves::height_of(peak, gain) / top.max(0.01)).min(1.0),
+                None => -1.0,
+            }
+        })
+        .collect()
+}
+
+/// Smooths a track's bar heights into an outline: each point takes the
+/// loudest one near it (so a short word keeps its height), then a short
+/// bell-shaped blur rounds it off into a soft shape. Heights not read yet
+/// count as silence, and a whisper of noise as none.
+fn smooth_wave(h: &[f32]) -> Vec<f32> {
+    const WIDEN: isize = 2;
+    const WEIGHTS: [f32; 9] = [0.04, 0.08, 0.12, 0.16, 0.2, 0.16, 0.12, 0.08, 0.04];
+    let at = |v: &[f32], i: isize| if i < 0 { 0.0 } else { v.get(i as usize).copied().unwrap_or(0.0).max(0.0) };
+    let wide: Vec<f32> = (0..h.len() as isize).map(|i| (-WIDEN..=WIDEN).map(|k| at(h, i + k)).fold(0.0, f32::max)).collect();
+    let half = WEIGHTS.len() as isize / 2;
+    (0..h.len() as isize)
+        .map(|i| {
+            let v: f32 = WEIGHTS.iter().enumerate().map(|(k, w)| w * at(&wide, i + k as isize - half)).sum();
+            if v < 0.03 { 0.0 } else { v }
+        })
+        .collect()
+}
+
+/// A track's sound picture: a soft shape mirrored around a line in the
+/// track's color (filled lightly, outlined), dimmer where the edit doesn't
+/// keep the clip.
+fn draw_wave(p: &egui::Painter, rect: Rect, heights: Option<&[f32]>, color: Color32, c: &Colors, kept: &[(f32, f32)]) {
+    p.rect_filled(rect, 6.0, c.timeline.0);
+    let mid = rect.center().y;
+    let span = rect.x_range().shrink(4.0);
+    let kept: Arc<Vec<(f32, f32)>> = Arc::new(kept.to_vec());
+    let inside = {
+        let kept = kept.clone();
+        move |x: f32| kept.iter().any(|&(a, b)| x >= a - 0.5 && x <= b + 0.5)
+    };
+    let line = |width: f32, on: Color32, off: Color32| {
+        let inside = inside.clone();
+        egui::epaint::PathStroke::new_uv(width, move |_, at| if inside(at.x) { on } else { off })
+    };
+    let Some(h) = heights.filter(|h| !h.is_empty()) else {
+        p.add(egui::Shape::line(vec![pos2(span.min, mid), pos2(span.max, mid)], line(1.5, color.gamma_multiply(0.5), color.gamma_multiply(0.2))));
+        return;
+    };
+    let v = smooth_wave(h);
+    let room = rect.height() / 2.0 - 2.0;
+    let step = span.span() / (v.len().max(2) - 1) as f32;
+    let fill_on = color.gamma_multiply(0.42);
+    let fill_off = color.gamma_multiply(0.12);
+    let mut mesh = egui::Mesh::default();
+    let mut top = Vec::with_capacity(v.len());
+    let mut bottom = Vec::with_capacity(v.len());
+    for (i, &h) in v.iter().enumerate() {
+        let x = span.min + i as f32 * step;
+        let d = h * room;
+        let fill = if inside(x) { fill_on } else { fill_off };
+        let n = mesh.vertices.len() as u32;
+        mesh.colored_vertex(pos2(x, mid - d), fill);
+        mesh.colored_vertex(pos2(x, mid + d), fill);
+        if i > 0 {
+            mesh.add_triangle(n - 2, n - 1, n);
+            mesh.add_triangle(n - 1, n, n + 1);
+        }
+        top.push(pos2(x, mid - d));
+        bottom.push(pos2(x, mid + d));
+    }
+    p.add(egui::Shape::mesh(mesh));
+    let edge = line(1.2, color, color.gamma_multiply(0.35));
+    p.add(egui::Shape::line(top, edge.clone()));
+    p.add(egui::Shape::line(bottom, edge));
+    p.add(egui::Shape::line(vec![pos2(span.min, mid), pos2(span.max, mid)], line(1.5, color, color.gamma_multiply(0.35))));
+}
+
+/// The playhead: a grip on the time marks and a line down through the rows.
+fn draw_playhead(p: &egui::Painter, x: f32, top: f32, bottom: f32, c: &Colors) {
+    let color = c.playhead.0;
+    p.line_segment([pos2(x, top + 8.0), pos2(x, bottom)], Stroke::new(2.0, color));
+    let grip = Rect::from_center_size(pos2(x, top + 5.0), vec2(12.0, 12.0));
+    p.add(egui::Shape::convex_polygon(
+        vec![grip.left_top(), grip.right_top(), pos2(grip.right(), grip.center().y + 1.0), pos2(x, grip.bottom() + 3.0), pos2(grip.left(), grip.center().y + 1.0)],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// The pieces as small chips (click one to select it), then arrows that
+/// move the selected one earlier or later.
+fn piece_chips(ui: &mut egui::Ui, l: &mut Loaded, theme: &Theme, mode: TrimMode) {
+    let c = &theme.colors;
+    let font = egui::FontId::proportional(theme.fonts.small.max(12.0));
+    let mut pick = None;
+    let arrows_w = 2.0 * 30.0 + 8.0;
+    for (i, piece) in l.pieces.iter().enumerate() {
+        let g = ui.painter().layout_no_wrap(format!("{}  {}", i + 1, fmt_length(piece.seconds(mode))), font.clone(), Color32::PLACEHOLDER);
+        let size = vec2(g.size().x + 20.0, 28.0);
+        if ui.available_width() < size.x + arrows_w + 20.0 {
+            ui.label(RichText::new(format!("+{}", l.pieces.len() - i)).color(c.text_dim.0));
+            break;
+        }
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        let selected = i == l.sel;
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, format!("Piece {}", i + 1)));
+        let p = ui.painter();
+        let fill = if selected { c.timeline_selection.0 } else if resp.hovered() { c.widget_hover.0 } else { c.widget.0 };
+        p.rect_filled(rect, 7.0, fill);
+        p.rect_stroke(rect, 7.0, Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { c.accent.0 } else { c.border.0 }), egui::StrokeKind::Inside);
+        p.galley(pos2(rect.left() + 10.0, rect.center().y - g.size().y / 2.0), g, if selected { c.text.0 } else { c.text_dim.0 });
+        let name = piece.probe.path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let first = piece.first(mode);
+        let tip = format!(
+            "{name}\n{} \u{2013} {}",
+            fmt_clock(piece.probe.time_of(first)),
+            fmt_clock(piece.probe.time_of(piece.end) + piece.probe.frame_duration())
+        );
+        if resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            pick = Some(i);
+        }
+        ui.add_space(4.0);
+    }
+    ui.add_space(4.0);
+    if tool(ui, &icon_left, l.sel > 0, "Move this piece earlier", c).clicked() {
+        l.edit(|l| l.move_by(-1));
+    }
+    if tool(ui, &icon_right, l.sel + 1 < l.pieces.len(), "Move this piece later", c).clicked() {
+        l.edit(|l| l.move_by(1));
+    }
+    if let Some(i) = pick {
+        l.playing = None;
+        l.select(i, mode);
+    }
+}
+
+// ---- buttons --------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    /// Filled like a widget, with a border.
+    Plain,
+    /// The accent color: the main action.
+    Primary,
+    /// Just a border.
+    Outline,
+}
+
+type IconFn<'a> = &'a dyn Fn(&egui::Painter, Rect, Color32);
+
+/// A rounded 32 px button: text, maybe an icon before it.
+fn button(ui: &mut egui::Ui, theme: &Theme, text: &str, look: Look, icon: Option<IconFn>, enabled: bool) -> egui::Response {
+    let c = &theme.colors;
+    let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(theme.fonts.button), Color32::PLACEHOLDER);
+    let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
+    let size = vec2(galley.size().x + icon_w + 28.0, 32.0);
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, text));
+    let hovered = enabled && resp.hovered();
+    let down = enabled && resp.is_pointer_button_down_on();
+    let (fill, fg, edge) = match look {
+        Look::Primary => {
+            let fill = if down { c.accent.0.gamma_multiply(0.85) } else if hovered { c.accent.0.lerp_to_gamma(Color32::WHITE, 0.12) } else { c.accent.0 };
+            (fill, c.accent_text.0, None)
+        }
+        Look::Plain => (if down { c.widget_active.0 } else if hovered { c.widget_hover.0 } else { c.widget.0 }, c.text.0, Some(c.border.0)),
+        Look::Outline => (if down { c.widget_active.0 } else if hovered { c.widget_hover.0 } else { Color32::TRANSPARENT }, c.text.0, Some(c.border.0)),
+    };
+    let alpha = if enabled { 1.0 } else { 0.45 };
+    let p = ui.painter();
+    p.rect_filled(rect, 8.0, fill.gamma_multiply(alpha));
+    if let Some(edge) = edge {
+        p.rect_stroke(rect, 8.0, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    }
+    let fg = fg.gamma_multiply(alpha);
+    let mut x = rect.left() + 14.0;
+    if let Some(icon) = icon {
+        icon(p, Rect::from_center_size(pos2(x + 7.0, rect.center().y), vec2(14.0, 14.0)), fg);
+        x += icon_w;
+    }
+    p.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, fg);
+    if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp }
+}
+
+/// A 32 px icon button in a row.
+fn tool(ui: &mut egui::Ui, icon: IconFn, enabled: bool, tip: &str, c: &Colors) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), if enabled { Sense::click() } else { Sense::hover() });
+    paint_tool(ui, rect, &resp, icon, enabled, c);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tip));
+    let resp = resp.on_hover_text(tip);
+    if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp }
+}
+
+/// An icon button at `rect`.
+fn tool_at(ui: &mut egui::Ui, rect: Rect, id: &str, icon: IconFn, enabled: bool, tip: &str, c: &Colors) -> egui::Response {
+    let resp = ui.interact(rect, egui::Id::unique(id), if enabled { Sense::click() } else { Sense::hover() });
+    paint_tool(ui, rect, &resp, icon, enabled, c);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tip));
+    let resp = resp.on_hover_text(tip);
+    if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp }
+}
+
+fn paint_tool(ui: &egui::Ui, rect: Rect, resp: &egui::Response, icon: IconFn, enabled: bool, c: &Colors) {
+    let p = ui.painter();
+    if enabled && resp.hovered() {
+        p.rect_filled(rect, 7.0, if resp.is_pointer_button_down_on() { c.widget_active.0 } else { c.widget_hover.0 });
+    }
+    let fg = if enabled { c.text.0 } else { c.text_dim.0.gamma_multiply(0.55) };
+    let side = (rect.width().min(rect.height()) - 14.0).clamp(10.0, 18.0);
+    icon(p, Rect::from_center_size(rect.center(), vec2(side, side)), fg);
+}
+
+/// "Fast | Precise".
+fn segmented(ui: &mut egui::Ui, theme: &Theme, precise: &mut bool) {
+    let c = &theme.colors;
+    let font = egui::FontId::proportional(theme.fonts.button);
+    let parts = [
+        ("Fast", false, "Lossless and instant. Starts snap to the keyframe before (one per second)."),
+        ("Precise", true, "Frame-exact starts, and joins any clips. Re-encodes with your encoder at a high bitrate (takes a few seconds)."),
+    ];
+    let galleys: Vec<_> = parts.iter().map(|(t, ..)| ui.painter().layout_no_wrap(t.to_string(), font.clone(), Color32::PLACEHOLDER)).collect();
+    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 26.0).collect();
+    let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 6.0, 32.0), Sense::hover());
+    let p = ui.painter().clone();
+    p.rect_filled(rect, 8.0, c.widget.0);
+    p.rect_stroke(rect, 8.0, Stroke::new(1.0, c.border.0), egui::StrokeKind::Inside);
+    let mut x = rect.left() + 3.0;
+    for (((text, value, tip), g), w) in parts.iter().zip(galleys).zip(widths) {
+        let r = Rect::from_min_size(pos2(x, rect.top() + 3.0), vec2(w, rect.height() - 6.0));
+        x += w;
+        let resp = ui.interact(r, egui::Id::unique(("editor-mode", *text)), Sense::click());
+        let on = *precise == *value;
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, *text));
+        if on {
+            p.rect_filled(r, 6.0, c.widget_active.0);
+        } else if resp.hovered() {
+            p.rect_filled(r, 6.0, c.widget_hover.0);
+        }
+        p.galley(pos2(r.center().x - g.size().x / 2.0, r.center().y - g.size().y / 2.0), g, if on { c.text.0 } else { c.text_dim.0 });
+        if resp.on_hover_text(*tip).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            *precise = *value;
+        }
+    }
+}
+
+/// Why `name` can't be the clip's new name (without the extension): what's
+/// wrong, or "" while there's nothing to save yet (empty). None: it can.
+fn rename_problem(path: &std::path::Path, name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Some(String::new());
+    }
+    if name.chars().any(|ch| r#"\/:*?"<>|"#.contains(ch) || ch.is_control()) {
+        return Some(r#"Names can't use \ / : * ? " < > |"#.into());
+    }
+    if name.ends_with('.') {
+        return Some("Names can't end with a dot.".into());
+    }
+    let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "mp4".into());
+    let to = path.with_file_name(format!("{name}.{ext}"));
+    if to != path && to.exists() && !to.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy()) {
+        return Some("A clip with that name already exists.".into());
+    }
+    None
+}
+
+// ---- icons (line drawings on a 20 x 20 grid) --------------------------------------------
+
+/// The point (x, y) of a 20 x 20 grid centered in `r`, and a line of the
+/// grid's weight.
+fn grid(r: Rect, color: Color32) -> (impl Fn(f32, f32) -> Pos2, Stroke) {
+    let u = r.width() / 20.0;
+    let c = r.center();
+    (move |x, y| c + vec2(x, y) * u, Stroke::new((1.8 * u).max(1.3), color))
+}
+
+fn icon_back(p: &egui::Painter, r: Rect, color: Color32) {
+    let (at, s) = grid(r, color);
+    p.line(vec![at(3.0, -7.0), at(-4.0, 0.0), at(3.0, 7.0)], s);
+}
+
+fn icon_left(p: &egui::Painter, r: Rect, color: Color32) {
+    let (at, s) = grid(r, color);
+    p.line(vec![at(3.0, -6.0), at(-3.0, 0.0), at(3.0, 6.0)], s);
+}
+
+fn icon_right(p: &egui::Painter, r: Rect, color: Color32) {
+    let (at, s) = grid(r, color);
+    p.line(vec![at(-3.0, -6.0), at(3.0, 0.0), at(-3.0, 6.0)], s);
+}
+
+fn icon_check(p: &egui::Painter, r: Rect, color: Color32) {
+    let (at, s) = grid(r, color);
+    p.line(vec![at(-7.0, 0.5), at(-2.5, 5.0), at(7.0, -5.5)], s);
+}
+
+fn icon_x(p: &egui::Painter, r: Rect, color: Color32) {
+    let (at, s) = grid(r, color);
+    p.line_segment([at(-6.0, -6.0), at(6.0, 6.0)], s);
+    p.line_segment([at(-6.0, 6.0), at(6.0, -6.0)], s);
+}
+
+fn icon_plus(p: &egui::Painter, r: Rect, color: Color32) {
+    let (at, s) = grid(r, color);
+    p.line_segment([at(0.0, -7.0), at(0.0, 7.0)], s);
+    p.line_segment([at(-7.0, 0.0), at(7.0, 0.0)], s);
+}
+
+fn icon_folder(p: &egui::Painter, r: Rect, color: Color32) {
+    let (at, s) = grid(r, color);
+    p.add(egui::Shape::closed_line(vec![at(-8.0, -6.0), at(-2.5, -6.0), at(-0.5, -3.5), at(8.0, -3.5), at(8.0, 6.5), at(-8.0, 6.5)], s));
+}
+
+/// An arrow curling back (undo), or forward (`mirror`: redo).
+fn curl(p: &egui::Painter, r: Rect, color: Color32, mirror: bool) {
+    let (at, s) = grid(r, color);
+    let m = if mirror { -1.0 } else { 1.0 };
+    let at = |x: f32, y: f32| at(x * m, y);
+    let mut body = vec![at(-6.0, -3.0)];
+    body.extend((0..=12).map(|i| {
+        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 12.0;
+        at(2.0 + 4.5 * a.cos(), 1.5 + 4.5 * a.sin())
+    }));
+    body.push(at(-4.0, 6.0));
+    p.line(body, s);
+    p.line(vec![at(-3.0, -6.5), at(-6.5, -3.0), at(-3.0, 0.5)], s);
+}
+
+fn icon_undo(p: &egui::Painter, r: Rect, color: Color32) {
+    curl(p, r, color, false);
+}
+
+fn icon_redo(p: &egui::Painter, r: Rect, color: Color32) {
+    curl(p, r, color, true);
+}
+
+fn icon_scissors(p: &egui::Painter, r: Rect, color: Color32) {
+    super::chrome::paint_icon(p, r, super::chrome::Icon::Scissors, color);
+}
+
+/// "[←": the piece starts here (or "→]", `end`: it ends here).
+fn bracket(p: &egui::Painter, r: Rect, color: Color32, end: bool) {
+    let (at, s) = grid(r, color);
+    let m = if end { -1.0 } else { 1.0 };
+    let at = |x: f32, y: f32| at(x * m, y);
+    p.line(vec![at(-4.0, -7.5), at(-7.5, -7.5), at(-7.5, 7.5), at(-4.0, 7.5)], s);
+    p.line_segment([at(7.5, 0.0), at(-3.0, 0.0)], s);
+    p.line(vec![at(0.5, -3.5), at(-3.0, 0.0), at(0.5, 3.5)], s);
+}
+
+fn icon_set_start(p: &egui::Painter, r: Rect, color: Color32) {
+    bracket(p, r, color, false);
+}
+
+fn icon_set_end(p: &egui::Painter, r: Rect, color: Color32) {
+    bracket(p, r, color, true);
+}
+
+fn icon_trash(p: &egui::Painter, r: Rect, color: Color32) {
+    let (at, s) = grid(r, color);
+    p.line_segment([at(-7.5, -5.0), at(7.5, -5.0)], s);
+    p.line(vec![at(-2.5, -5.0), at(-2.5, -7.5), at(2.5, -7.5), at(2.5, -5.0)], s);
+    p.line(vec![at(-5.5, -5.0), at(-4.5, 7.5), at(4.5, 7.5), at(5.5, -5.0)], s);
+    p.line_segment([at(-1.5, -1.5), at(-1.5, 4.0)], s);
+    p.line_segment([at(1.5, -1.5), at(1.5, 4.0)], s);
+}
+
+/// "|◀" (or "▶|", `fwd`).
+fn skip(p: &egui::Painter, r: Rect, color: Color32, fwd: bool) {
+    let (at, s) = grid(r, color);
+    let m = if fwd { -1.0 } else { 1.0 };
+    let at = |x: f32, y: f32| at(x * m, y);
+    p.line_segment([at(-6.5, -6.5), at(-6.5, 6.5)], Stroke::new(s.width * 1.2, color));
+    let tri = vec![at(6.5, -6.5), at(6.5, 6.5), at(-4.0, 0.0)];
+    p.add(egui::Shape::convex_polygon(if fwd { tri.into_iter().rev().collect() } else { tri }, color, Stroke::NONE));
+}
+
+fn icon_skip_back(p: &egui::Painter, r: Rect, color: Color32) {
+    skip(p, r, color, false);
+}
+
+fn icon_skip_fwd(p: &egui::Painter, r: Rect, color: Color32) {
+    skip(p, r, color, true);
 }
 
 #[cfg(test)]
@@ -2396,5 +3216,165 @@ mod tests {
         assert_eq!(l.playing.map(|(_, f)| f), Some(l.playhead));
         assert_eq!(fmt_player(65.9, 120.0), "1:05");
         assert_eq!(fmt_player(3725.0, 4000.0), "1:02:05");
+    }
+
+    /// A clip with a track per app (`apps`), or the 3 tracks of 0.8.0-0.8.4
+    /// when `apps` is empty.
+    fn clip_with_tracks(name: &str, apps: &[&str]) -> Arc<ClipProbe> {
+        let mut c = (*clip(name, 600)).clone();
+        c.separate_audio = true;
+        c.track_names = crate::audio::TRACK_NAMES.iter().map(|t| t.to_string()).chain(apps.iter().map(|a| a.to_string())).collect();
+        c.audio_tracks = c.track_names.len();
+        Arc::new(c)
+    }
+
+    #[test]
+    fn a_row_for_your_voice_and_each_app() {
+        let other = crate::audio::OTHER_APPS;
+        let a = clip_with_tracks("a.mp4", &["deadlock", "Discord", other]);
+        let b = clip_with_tracks("b.mp4", &["Discord", "Spotify"]);
+        let names = |rows: &[Row]| rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+        let rows = track_rows(&[Piece::whole(a.clone()), Piece::whole(b.clone())], true);
+        // Each app once, in the order the pieces have them; "Other apps" last.
+        assert_eq!(names(&rows), ["Microphone", "deadlock", "Discord", "Spotify", other]);
+        let letters: Vec<_> = rows.iter().map(|r| r.letter.as_str()).collect();
+        assert_eq!(letters, ["M", "D", "D", "S", "+"]);
+        // The two "D"s differ in color.
+        assert_ne!(rows[1].color, rows[2].color);
+        // Where each row's sound is in each clip.
+        let discord = &rows[2].track;
+        assert_eq!((discord.index_in(&a), discord.index_in(&b)), (Some(4), Some(3)));
+        assert_eq!((rows[3].track.index_in(&a), rows[3].track.index_in(&b)), (None, Some(4)));
+        assert_eq!(Track::Mic.index_in(&a), Some(2));
+        assert_eq!(Track::All.index_in(&a), Some(0));
+
+        // Clips with all their sound on one track: no rows, only "All sound".
+        let plain = clip("c.mp4", 600);
+        assert!(track_rows(&[Piece::whole(plain.clone())], true).is_empty());
+        assert_eq!((Track::All.index_in(&plain), Track::Mic.index_in(&plain)), (Some(0), None));
+        // Clips from before app tracks: voice and PC sound.
+        let old = clip_with_tracks("d.mp4", &[]);
+        assert_eq!(names(&track_rows(&[Piece::whole(old.clone())], false)), ["Microphone", "PC sound"]);
+        assert_eq!(Track::Pc.index_in(&old), Some(1));
+        let mixed = track_rows(&[Piece::whole(old), Piece::whole(b)], false);
+        assert_eq!(names(&mixed), ["Microphone", "Discord", "Spotify", "PC sound (older clips)"]);
+
+        // Volumes go to the right part of the mix.
+        let mut mix = Mix::default();
+        discord.set_volume(&mut mix, 0.6);
+        Track::Mic.set_volume(&mut mix, 0.0);
+        assert_eq!((mix.app("Discord"), mix.app("Spotify"), mix.mic, mix.clip), (0.6, 1.0, 0.0, 1.0));
+        assert_eq!(discord.volume(&mix), 0.6);
+    }
+
+    #[test]
+    fn sound_pictures_line_up_with_the_video() {
+        use crate::trimmer::waves::height_of;
+        // 10 s; loud from 5.2 s to 5.8 s, silent elsewhere.
+        let probe = clip("a.mp4", 600);
+        let mut levels = vec![0u8; 1000];
+        levels[520..580].fill(255);
+        // 20 px wide: one bar per second.
+        let h = wave_heights(&levels, &probe, 20.0, 1.0, 1.0);
+        assert_eq!(h.len(), 10);
+        assert_eq!(h.iter().map(|v| (*v > 0.5) as u8).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+        // Turned down, it's lower; drawn against a quieter clip's loudest
+        // level, it's taller (never past the top).
+        let quiet = wave_heights(&levels, &probe, 20.0, 0.25, 1.0)[5];
+        assert!((quiet - height_of(255, 0.25)).abs() < 1e-6 && quiet < 1.0, "{quiet}");
+        assert_eq!(wave_heights(&levels, &probe, 20.0, 1.0, 0.5)[5], 1.0);
+        assert!((wave_heights(&levels, &probe, 20.0, 0.25, 0.5)[5] - (quiet / 0.5).min(1.0)).abs() < 1e-6);
+        // Muted: flat.
+        assert!(wave_heights(&levels, &probe, 20.0, 0.0, 1.0).iter().all(|v| *v == 0.0));
+        // Sound that starts 0.5 s before the video: the loud part is drawn
+        // half a second earlier, across seconds 4 and 5.
+        let mut early = (*probe).clone();
+        early.video_offset = 0.5;
+        let h = wave_heights(&levels, &early, 20.0, 1.0, 1.0);
+        assert_eq!(h.iter().map(|v| (*v > 0.5) as u8).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 1, 0, 0, 0, 0]);
+        // The drawn outline: a loud moment becomes a soft hump, full height
+        // in its middle, tapering to nothing on both sides.
+        let mut spike = vec![0.0; 40];
+        spike[17..23].fill(1.0);
+        let soft = smooth_wave(&spike);
+        assert!(soft[19] > 0.99, "{}", soft[19]);
+        assert!(soft[12] > 0.0 && soft[12] < soft[14] && soft[14] < soft[16]);
+        assert!((soft[16] - soft[23]).abs() < 1e-6 && soft[10] == 0.0 && soft[30] == 0.0);
+        // A short word keeps most of its height.
+        let mut word = vec![0.0; 40];
+        word[20] = 0.8;
+        assert!(smooth_wave(&word)[20] > 0.6);
+        // Not read yet (-1) draws as silence; faint noise as none.
+        assert!(smooth_wave(&[-1.0; 12]).iter().all(|v| *v == 0.0));
+        assert!(smooth_wave(&[0.02; 12]).iter().all(|v| *v == 0.0));
+        // Levels still being read: the rest is marked unknown (-1).
+        let h = wave_heights(&levels[..250], &probe, 20.0, 1.0, 1.0);
+        assert_eq!(h[2], 0.0);
+        assert!(h[3..].iter().all(|v| *v == -1.0));
+    }
+
+    #[test]
+    fn clicks_on_the_time_marks_pick_the_piece_there() {
+        let mode = TrimMode::Precise;
+        let mut l = Loaded::new(clip("a.mp4", 600));
+        l.pieces = vec![
+            Piece { probe: l.probe.clone(), start: 0, end: 119 },
+            Piece { probe: l.probe.clone(), start: 240, end: 599 },
+            Piece::whole(clip("b.mp4", 300)),
+        ];
+        l.select(0, mode);
+        assert_eq!(piece_at(&l, 50, mode), Some(0));
+        assert_eq!(piece_at(&l, 300, mode), Some(1));
+        // A part that was cut out, or past the shown clip: none.
+        assert_eq!(piece_at(&l, 150, mode), None);
+        assert_eq!(piece_at(&l, 700, mode), None);
+        // Only pieces of the shown clip count (b's frame 50 isn't a's).
+        l.select(2, mode);
+        assert_eq!(piece_at(&l, 50, mode), Some(2));
+        assert_eq!(piece_at(&l, 299, mode), Some(2));
+    }
+
+    #[test]
+    fn waveforms_take_their_apps_icon_color() {
+        // A blue icon on a transparent square, with a white logo in it.
+        let mut icon = Vec::new();
+        for i in 0..48 * 48 {
+            let px: [u8; 4] = match i % 7 {
+                0 => [0, 0, 0, 0],
+                1 => [255, 255, 255, 255],
+                _ => [88, 101, 242, 255],
+            };
+            icon.extend(px);
+        }
+        let blue = icon_color(&icon).unwrap();
+        assert!(blue.b() > 230 && blue.r() < 100 && blue.g() < 110, "{blue:?}");
+        // Gray, white or black icons have no color of their own.
+        let gray: Vec<u8> = (0..48 * 48).flat_map(|i| if i % 2 == 0 { [230, 225, 215, 255] } else { [20, 20, 20, 255] }).collect();
+        assert_eq!(icon_color(&gray), None);
+        assert_eq!(icon_color(&[0; 64]), None);
+        // Brightened for dark themes, darkened for light ones, same hue.
+        let dim = Color32::from_rgb(40, 20, 100);
+        assert_eq!(for_theme(dim, true), Color32::from_rgb(86, 43, 215));
+        assert_eq!(for_theme(Color32::from_rgb(88, 101, 242), false), Color32::from_rgb(67, 77, 185));
+        assert_eq!(for_theme(Color32::from_rgb(88, 101, 242), true), Color32::from_rgb(88, 101, 242));
+    }
+
+    #[test]
+    fn rename_checks_the_new_name() {
+        let dir = std::env::temp_dir().join(format!("snag-rename-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.mp4");
+        std::fs::write(&a, b"").unwrap();
+        std::fs::write(dir.join("b.mp4"), b"").unwrap();
+        // Nothing typed yet: nothing to save, but nothing to complain about.
+        assert_eq!(rename_problem(&a, "  ").as_deref(), Some(""));
+        assert_eq!(rename_problem(&a, "b").as_deref(), Some("A clip with that name already exists."));
+        assert!(rename_problem(&a, "clip: the best").unwrap().starts_with("Names can't use"));
+        assert_eq!(rename_problem(&a, "ace.").as_deref(), Some("Names can't end with a dot."));
+        assert_eq!(rename_problem(&a, "ace"), None);
+        // Its own name, also in other letters (Windows names ignore case).
+        assert_eq!(rename_problem(&a, "a"), None);
+        assert_eq!(rename_problem(&a, "A"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

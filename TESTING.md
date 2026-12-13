@@ -46,8 +46,11 @@ key or combination (Esc cancels).
 - [ ] Sound tab: untick "Whole PC audio", tick only some apps, and check the next clip has only those
 - [ ] Trimmer: pressing Play also plays the clip's sound
 - [ ] Trimmer: the full-screen button (or F) fills the screen with the clip; the controls hide while it plays and come back when you move the mouse; Esc goes back
-- [ ] Trimmer: "Mute voice" on a clip you talk in, save it: your voice is gone, the game's sound isn't
-- [ ] Trimmer: on a new clip with Discord or Spotify playing, "Advanced sound options" lists each app (with its icon); turn one app down, save it: only that app is quieter
+- [ ] Trimmer: drag the Microphone slider to 0 on a clip you talk in, save it: your voice is gone, the game's sound isn't
+- [ ] Trimmer: on a new clip with Discord or Spotify playing, each app has its own row with a waveform; turn one app down, save it: only that app is quieter
+- [ ] Trimmer: one click on the video plays/pauses it; clicking the clip's pictures doesn't move the playhead, clicking the time marks above them does; dragging a handle moves the video with it
+- [ ] Trimmer: click the clip's name to rename it (Enter saves, Esc cancels); a name that's taken turns red
+- [ ] Trimmer: the mouse's back button (or the Library button) goes back to your clips and pauses the clip; the forward button brings the edit back
 - [ ] Uploads: delete a clip you uploaded to Streamable: its card in the Uploads list keeps its picture
 - [ ] Recording: **Ctrl+F9** starts a recording, **Ctrl+F9** again stops and saves it (also the Live tab button)
 - [ ] Settings > Recording > "Record my whole session": Snag records from the start; **Ctrl+F9** saves everything so far

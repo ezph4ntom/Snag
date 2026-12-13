@@ -1235,7 +1235,9 @@ impl LibraryTab {
 
     /// Renames a clip file (same folder and extension) and everything the
     /// library remembers about it.
-    fn rename(&mut self, from: &Path, name: &str) -> Result<(), String> {
+    /// Renames the clip at `from` to `name` (no extension) and everything
+    /// the library keeps about it; the new path.
+    pub(crate) fn rename(&mut self, from: &Path, name: &str) -> Result<PathBuf, String> {
         let name = name.trim();
         if name.is_empty() || name.chars().any(|ch| r#"\/:*?"<>|"#.contains(ch) || ch.is_control()) || name.ends_with('.') {
             return Err(r#"names can't be empty, end with a dot, or use \ / : * ? " < > |"#.into());
@@ -1243,7 +1245,7 @@ impl LibraryTab {
         let ext = from.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "mp4".into());
         let to = from.with_file_name(format!("{name}.{ext}"));
         if to == from {
-            return Ok(());
+            return Ok(to);
         }
         if to.exists() && !to.to_string_lossy().eq_ignore_ascii_case(&from.to_string_lossy()) {
             return Err(format!("{name}.{ext} already exists"));
@@ -1271,7 +1273,7 @@ impl LibraryTab {
         }
         self.last_scan = None;
         log::info!("renamed {} -> {}", from.display(), to.display());
-        Ok(())
+        Ok(to)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1628,6 +1630,11 @@ impl LibraryTab {
 
     /// Draws the delete dialog and the Streamable login when they're open
     /// (call every frame).
+    /// A dialog (delete, the Streamable login) is open.
+    pub fn modal_open(&self) -> bool {
+        self.confirm_delete.is_some() || self.login.open
+    }
+
     pub fn modals(&mut self, ctx: &egui::Context, shared: &Shared) {
         self.delete_dialog(ctx, shared);
         if !self.login.open {
@@ -1901,7 +1908,7 @@ fn segment(ui: &mut egui::Ui, theme: &crate::themes::Theme, name: &str, count: u
 }
 
 /// A small pen (rename): a thick body, a pointed tip, a cap line.
-fn paint_pen(p: &egui::Painter, r: Rect, col: Color32) {
+pub(super) fn paint_pen(p: &egui::Painter, r: Rect, col: Color32) {
     let tip = pos2(r.left() + 1.0, r.bottom() - 1.0);
     let end = pos2(r.right() - 1.0, r.top() + 1.0);
     let dir = (end - tip).normalized();

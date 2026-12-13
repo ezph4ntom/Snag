@@ -16,6 +16,7 @@ pub mod audio;
 pub mod filmstrip;
 pub mod mp4index;
 pub mod player;
+pub mod waves;
 
 use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;

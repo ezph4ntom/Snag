@@ -126,8 +126,24 @@ impl Shared {
     }
 }
 
+/// Where the window is, for the mouse's back and forward buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Tab(Tab),
+    /// The clip editor (in the Clips tab, with the whole window).
+    Editor,
+}
+
+/// Places kept for the mouse's back button.
+const HISTORY: usize = 50;
+
 struct App {
     tab: Tab,
+    /// Where the window was last frame, and before (back) and after (after
+    /// going back: forward).
+    place: Place,
+    back: Vec<Place>,
+    forward: Vec<Place>,
     shared: Shared,
     incoming: Receiver<CoreToUi>,
     connected: bool,
@@ -262,6 +278,9 @@ pub fn run(args: UiArgs) -> Result<()> {
             let theme_id = settings.theme.clone();
             Ok(Box::new(App {
                 tab,
+                place: Place::Tab(tab),
+                back: Vec::new(),
+                forward: Vec::new(),
                 shared: Shared {
                     settings,
                     dirty_at: None,
@@ -364,6 +383,136 @@ fn app_icon() -> egui::IconData {
 }
 
 impl App {
+    /// Where the window is now.
+    fn place(&self) -> Place {
+        if self.tab == Tab::Clips && self.trimmer.showing() { Place::Editor } else { Place::Tab(self.tab) }
+    }
+
+    /// Notes a move to another tab or into/out of the editor (after this
+    /// frame's clicks), for the back button. Leaving the editor pauses it.
+    fn track_place(&mut self) {
+        let now = self.place();
+        if now == self.place {
+            return;
+        }
+        if self.place == Place::Editor {
+            self.trimmer.pause();
+        }
+        self.back.push(self.place);
+        if self.back.len() > HISTORY {
+            self.back.remove(0);
+        }
+        self.forward.clear();
+        self.place = now;
+    }
+
+    /// Goes to `p` for the back / forward buttons. False if it isn't there
+    /// any more (the edit was closed, or its clip deleted).
+    fn go_to(&mut self, p: Place) -> bool {
+        match p {
+            Place::Editor => {
+                if !self.trimmer.showing() && !(self.trimmer.has_parked() && self.trimmer.unpark()) {
+                    return false;
+                }
+                self.tab = Tab::Clips;
+            }
+            Place::Tab(tab) => {
+                if tab == Tab::Clips && self.trimmer.showing() {
+                    self.trimmer.park(); // the library
+                }
+                self.tab = tab;
+            }
+        }
+        self.search.clear();
+        true
+    }
+
+    /// The mouse's back button (or Alt+Left): `back` true; its forward
+    /// button (Alt+Right): false.
+    fn go(&mut self, back: bool) {
+        let here = self.place();
+        loop {
+            let next = if back { self.back.pop() } else { self.forward.pop() };
+            let Some(p) = next else { return };
+            if p != here && self.go_to(p) {
+                if here == Place::Editor {
+                    self.trimmer.pause();
+                }
+                if back { self.forward.push(here) } else { self.back.push(here) }
+                self.place = self.place();
+                return;
+            }
+        }
+    }
+
+    /// The editor's "Library" button: like the back button when the
+    /// library is where the editor was opened from (forward comes back).
+    fn leave_editor(&mut self) {
+        if self.back.last() == Some(&Place::Tab(Tab::Clips)) {
+            self.go(true);
+        } else {
+            self.trimmer.park();
+        }
+    }
+
+    /// The clip editor with the whole window: its title bar ("Library", the
+    /// clip's name, the save buttons, the window's buttons), then the editor.
+    fn editor_window(&mut self, ui: &mut egui::Ui) {
+        let colors = self.shared.theme.colors.clone();
+        let border = egui::Stroke::new(1.0, colors.border.0);
+        let mut event = None;
+        egui::Panel::top("title")
+            .exact_size(chrome::TITLE_H)
+            .frame(egui::Frame::new().fill(colors.panel.0).stroke(egui::Stroke::NONE))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                chrome::bare_title_bar(ui, &colors, |ui, r| event = self.trimmer.top_bar(ui, r, &mut self.shared));
+                ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], border);
+            });
+        self.content_rect = ui.available_rect_before_wrap();
+        let m = self.shared.theme.spacing.window_margin.clamp(0.0, 127.0) as i8 + 6;
+        egui::CentralPanel::default_margins()
+            .frame(egui::Frame::new().fill(colors.background.0).inner_margin(egui::Margin::symmetric(m + 4, m)))
+            .show(ui, |ui| {
+                if self.trimmer.wants_clip_list() {
+                    self.library.refresh_list(ui.ctx(), &self.shared);
+                }
+                self.trimmer.body(ui, &mut self.shared, &self.library);
+            });
+        match event {
+            Some(trimmer_tab::Event::Back) => self.leave_editor(),
+            Some(trimmer_tab::Event::Rename(from, name)) => {
+                let result = self.library.rename(&from, &name);
+                self.trimmer.renamed(&from, result);
+            }
+            None => {}
+        }
+    }
+
+    /// What every frame ends with: dialogs, the toast, the window's outline.
+    fn finish_frame(&mut self, ctx: &egui::Context) {
+        self.library.modals(ctx, &self.shared);
+        self.close_dialog(ctx);
+        if self.whats_new.dialog(ctx, &self.shared) {
+            let now = crate::update::current();
+            if self.shared.settings.ui.last_seen_version != now {
+                self.shared.settings.ui.last_seen_version = now.to_string();
+                self.shared.mark_dirty();
+            }
+        }
+        self.draw_toast(ctx);
+        // A 1 px outline around the whole window (no Windows frame anymore).
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if !maximized {
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("window-outline")));
+            let border = egui::Stroke::new(1.0, self.shared.theme.colors.border.0);
+            painter.rect_stroke(ctx.content_rect(), 0.0, border, egui::StrokeKind::Inside);
+        }
+        self.track_place();
+        self.flush_outbox();
+    }
+
     fn handle_incoming(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.incoming.try_recv() {
             self.connected = true;
@@ -925,11 +1074,27 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         use crate::config::TabDock;
         let ctx = ui.ctx().clone();
+        // The mouse's side buttons (and Alt+Left / Alt+Right) go back and
+        // forward like in a browser; in full screen, back leaves it. Not
+        // while a dialog asks something.
+        let (back, forward) = ctx.input_mut(|i| {
+            let back = i.pointer.button_pressed(egui::PointerButton::Extra1) || i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft);
+            let forward = i.pointer.button_pressed(egui::PointerButton::Extra2) || i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight);
+            (back, forward)
+        });
+        let dialog = self.confirm_close || self.trimmer.wants_clip_list() || self.whats_new.is_open() || self.library.modal_open();
+        if self.trimmer.is_fullscreen() {
+            if back {
+                self.trimmer.leave_fullscreen(&ctx);
+            }
+        } else if (back || forward) && !dialog {
+            self.go(back);
+        }
         // The editor's full-screen player: just the video, nothing else.
         // (Left as soon as the editor isn't what's showing, or the window
         // needs to ask something before closing.)
         if self.trimmer.is_fullscreen() {
-            let editor_showing = self.tab == Tab::Clips && self.trimmer.is_open() && self.search.trim().is_empty();
+            let editor_showing = self.tab == Tab::Clips && self.trimmer.showing();
             if editor_showing && !self.confirm_close {
                 egui::CentralPanel::default_margins()
                     .frame(egui::Frame::new().fill(Color32::BLACK))
@@ -938,6 +1103,12 @@ impl eframe::App for App {
                 return;
             }
             self.trimmer.leave_fullscreen(&ctx);
+        }
+        // The clip editor has the whole window: its own title bar, no tabs.
+        if self.tab == Tab::Clips && self.trimmer.showing() {
+            self.editor_window(ui);
+            self.finish_frame(&ctx);
+            return;
         }
         let colors = self.shared.theme.colors.clone();
         let panel = colors.panel.0;
@@ -1050,19 +1221,12 @@ impl eframe::App for App {
                 match self.tab {
                 Tab::Live => self.live.ui(ui, &mut self.shared, &mut self.sound),
                 Tab::Sound => self.sound.ui(ui, &mut self.shared),
+                // (The editor, when it's open here, has the window: see
+                // `editor_window`.)
                 Tab::Clips => {
-                    if self.trimmer.is_open() {
-                        if self.trimmer.wants_clip_list() {
-                            self.library.refresh_list(ui.ctx(), &self.shared);
-                        }
-                        if self.trimmer.ui(ui, &mut self.shared, &self.library) {
-                            self.trimmer.close();
-                        }
-                    } else {
-                        self.library.trimmer_files = self.trimmer.files_in_use();
-                        if let Some(p) = self.library.ui(ui, &mut self.shared) {
-                            self.trimmer.load(p);
-                        }
+                    self.library.trimmer_files = self.trimmer.files_in_use();
+                    if let Some(p) = self.library.ui(ui, &mut self.shared) {
+                        self.trimmer.load(p);
                     }
                 }
                 Tab::Settings => {
@@ -1082,24 +1246,8 @@ impl eframe::App for App {
                 Tab::Quality => self.quality.ui(ui, &mut self.shared),
                 }
             });
-        self.library.modals(&ctx, &self.shared);
-        self.close_dialog(&ctx);
-        if self.whats_new.dialog(&ctx, &self.shared) {
-            let now = crate::update::current();
-            if self.shared.settings.ui.last_seen_version != now {
-                self.shared.settings.ui.last_seen_version = now.to_string();
-                self.shared.mark_dirty();
-            }
-        }
         self.dock_preview(&ctx);
-        self.draw_toast(&ctx);
-        // A 1 px outline around the whole window (no Windows frame anymore).
-        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        if !maximized {
-            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("window-outline")));
-            painter.rect_stroke(ctx.content_rect(), 0.0, border, egui::StrokeKind::Inside);
-        }
-        self.flush_outbox();
+        self.finish_frame(&ctx);
     }
 }
 

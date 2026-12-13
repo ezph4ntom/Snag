@@ -26,6 +26,19 @@ pub struct Notes {
 /// Newest first. The top entry must be the current version (tested).
 pub const HISTORY: &[Notes] = &[
     Notes {
+        version: "0.9.0",
+        new: &[
+            "A new clip editor that fills the window: a bigger video, and a row for each sound with its app's icon, its volume and its waveform.",
+            "Click the video to play or pause it.",
+            "Rename a clip from the editor: click its name at the top.",
+            "Your mouse's back and forward buttons move between your clips and the editor, like in a browser.",
+        ],
+        fixed: &[
+            "The clip no longer keeps playing after you leave the editor.",
+            "Clicking the clip's pictures no longer moves the playhead. Click the time marks above them to move it.",
+        ],
+    },
+    Notes {
         version: "0.8.9",
         new: &["Clip editor: watch your clip full screen. Use the button in the video's corner, F, or double-click the video. Esc to leave."],
         fixed: &[],
@@ -265,6 +278,11 @@ impl WhatsNew {
     /// Settings > About: the latest versions' notes.
     pub fn show_recent(&mut self) {
         self.open = HISTORY.iter().take(3).collect();
+    }
+
+    /// The dialog is showing.
+    pub fn is_open(&self) -> bool {
+        !self.open.is_empty()
     }
 
     /// Draws the dialog while it's open. Returns true when it was closed
