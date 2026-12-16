@@ -128,6 +128,13 @@ struct Loaded {
     strips: Vec<Strip>,
     /// Pictures of each clip's sound tracks (clips with separate tracks).
     waves: Vec<(Arc<ClipProbe>, Waves)>,
+    /// "Balance sound" was pressed: the volumes before and after (while
+    /// they're still as it set them, the button offers to undo it), and a
+    /// word on the tracks it left alone.
+    balanced: Option<(Mix, Mix, String)>,
+    /// Whether any track of the clips read so far has sound, for that
+    /// many finished clips (worked out once, not every frame).
+    sound_check: Option<(usize, bool)>,
     drag: Option<Drag>,
     /// The time marks are pressed: whether it was playing before (it goes
     /// on when they're let go).
@@ -162,6 +169,8 @@ impl Loaded {
             mix: Mix::default(),
             strips: Vec::new(),
             waves: Vec::new(),
+            balanced: None,
+            sound_check: None,
             drag: None,
             scrub_resume: None,
             drag_before: None,
@@ -1429,6 +1438,10 @@ impl TrimmerTab {
             }
             ui.add_space(6.0);
             segmented(ui, &theme, &mut self.precise);
+            if !rows.is_empty() {
+                ui.add_space(6.0);
+                balance_button(ui, &theme, l, &rows, mode);
+            }
         });
         // Between them: the pieces (when there are several) and a word on
         // what's going on.
@@ -2331,6 +2344,115 @@ fn read_icon(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
         .then(|| (info.width, info.height, buf[..(info.width * info.height * 4) as usize].to_vec()))
 }
 
+/// "Balance sound": brings your voice and each app to about the same
+/// loudness in one click (their sliders move; you can still change them),
+/// then offers to undo it until a slider is moved.
+fn balance_button(ui: &mut egui::Ui, theme: &Theme, l: &mut Loaded, rows: &[Row], mode: TrimMode) {
+    if let Some((before, _, left)) = l.balanced.as_ref().filter(|(_, after, _)| *after == l.mix) {
+        let (before, tip) = (before.clone(), format!("Put the volumes back the way they were.{left}"));
+        let b = button(ui, theme, "Undo balance", Look::Plain, Some(&icon_undo), true);
+        if b.on_hover_text(tip).clicked() {
+            l.mix = before;
+            l.balanced = None;
+        }
+        return;
+    }
+    let reading = l.pieces.iter().any(|p| l.waves.iter().any(|(q, w)| Arc::ptr_eq(q, &p.probe) && w.running()));
+    let has_sound = !reading && has_sound(l, rows);
+    let tip = if reading {
+        "Reading the clip's sound..."
+    } else if !has_sound {
+        "These tracks have no sound to balance"
+    } else {
+        "Makes your voice and each app about as loud as each other, in the parts you keep. You can still move the sliders after."
+    };
+    let b = button(ui, theme, "Balance sound", Look::Outline, Some(&icon_balance), has_sound);
+    if b.on_hover_text(tip).clicked() {
+        balance_sound(l, rows, mode);
+    }
+}
+
+/// The lines the Undo balance tip adds about tracks it left alone ("" when
+/// every track was balanced), each starting on a new line.
+fn left_alone(quiet: &[&str], silent: &[&str]) -> String {
+    let mut out = String::new();
+    if !quiet.is_empty() {
+        out += &format!("\n\n{} stayed as it was: far quieter than the rest, so it counts as background.", quiet.join(", "));
+    }
+    if !silent.is_empty() {
+        out += &format!("\n\n{} stayed as it was: no sound in the parts you keep.", silent.join(", "));
+    }
+    out
+}
+
+/// Whether any row's track has sound (louder than -50 dB) in the clips
+/// read so far; worked out again only when another clip has been read.
+fn has_sound(l: &mut Loaded, rows: &[Row]) -> bool {
+    let done = l.waves.len();
+    if let Some((n, yes)) = l.sound_check
+        && n == done
+    {
+        return yes;
+    }
+    let loud = crate::trimmer::waves::level_of(10f32.powf(-50.0 / 20.0));
+    let yes = l.waves.iter().any(|(probe, w)| {
+        let tracks: Vec<usize> = rows.iter().filter_map(|r| r.track.index_in(probe)).collect();
+        w.with_rms(|all| tracks.iter().any(|&i| all.get(i).is_some_and(|t| t.iter().any(|v| *v > loud))))
+    });
+    l.sound_check = Some((done, yes));
+    yes
+}
+
+/// How loud each row's track is (dB) over the parts of the clips the edit
+/// keeps; None for a track with no sound there.
+fn rows_loudness(l: &Loaded, rows: &[Row], mode: TrimMode) -> Vec<Option<f32>> {
+    let per = crate::trimmer::waves::PER_SECOND;
+    rows.iter()
+        .map(|row| {
+            let mut parts: Vec<Vec<u8>> = Vec::new();
+            for p in &l.pieces {
+                let Some(i) = row.track.index_in(&p.probe) else { continue };
+                let Some((_, w)) = l.waves.iter().find(|(q, _)| Arc::ptr_eq(q, &p.probe)) else { continue };
+                let off = p.probe.video_offset;
+                let a = ((p.probe.time_of(p.first(mode)) + off).max(0.0) * per).floor() as usize;
+                let b = ((p.probe.time_of(p.end) + p.probe.frame_duration() + off).max(0.0) * per).ceil() as usize;
+                w.with_rms(|all| {
+                    if let Some(t) = all.get(i) {
+                        let b = b.min(t.len());
+                        if a < b {
+                            parts.push(t[a..b].to_vec());
+                        }
+                    }
+                });
+            }
+            let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+            crate::trimmer::waves::loudness(&parts)
+        })
+        .collect()
+}
+
+/// Sets each row's volume so the tracks end up about equally loud.
+fn balance_sound(l: &mut Loaded, rows: &[Row], mode: TrimMode) {
+    let loud = rows_loudness(l, rows, mode);
+    let gains: Vec<Option<f32>> = crate::trimmer::waves::balance(&loud, &vec![Mix::MAX; loud.len()])
+        .into_iter()
+        .map(|g| g.map(|g| (g.max(0.05) * 100.0).round() / 100.0))
+        .collect();
+    if gains.iter().all(Option::is_none) {
+        return;
+    }
+    let before = l.mix.clone();
+    let (mut quiet, mut silent) = (Vec::new(), Vec::new());
+    for ((row, gain), loud) in rows.iter().zip(gains).zip(&loud) {
+        match (gain, loud) {
+            (Some(g), _) => row.track.set_volume(&mut l.mix, g),
+            (None, Some(_)) => quiet.push(row.name.as_str()),
+            (None, None) => silent.push(row.name.as_str()),
+        }
+    }
+    l.balanced = Some((before, l.mix.clone(), left_alone(&quiet, &silent)));
+}
+
 /// A thin slider from 0 to `max` (a mark at 1 = 100 %, which it snaps to;
 /// double-click: back to 100 %).
 fn level_slider(ui: &mut egui::Ui, rect: Rect, id: egui::Id, value: &mut f32, max: f32, color: Color32, c: &Colors) -> egui::Response {
@@ -2944,6 +3066,15 @@ fn curl(p: &egui::Painter, r: Rect, color: Color32, mirror: bool) {
     body.push(at(-4.0, 6.0));
     p.line(body, s);
     p.line(vec![at(-3.0, -6.5), at(-6.5, -3.0), at(-3.0, 0.5)], s);
+}
+
+/// Three level sliders at one height: sound balanced.
+fn icon_balance(p: &egui::Painter, r: Rect, color: Color32) {
+    let (at, s) = grid(r, color);
+    for (x, knob) in [(-6.0, 2.5), (0.0, -3.0), (6.0, 1.0)] {
+        p.line_segment([at(x, -8.0), at(x, 8.0)], s);
+        p.circle_filled(at(x, knob), s.width * 1.6, color);
+    }
 }
 
 fn icon_undo(p: &egui::Painter, r: Rect, color: Color32) {

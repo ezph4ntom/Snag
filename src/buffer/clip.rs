@@ -138,6 +138,56 @@ pub fn stream_args(session: &Session, from: f64, to: f64) -> (Vec<String>, usize
     (a, fixed + apps.len())
 }
 
+/// How loud your voice and each app were over the last `seconds` of the
+/// buffer (at most; less if it holds less), for the Sound tab's "Balance
+/// for me". Needs separate tracks. Apps that shared a track in that time
+/// (and "Other apps") aren't measured: their sound can't be told apart.
+pub fn measure_sound(session: &Session, seconds: f64) -> Result<crate::app::ipc::SoundHeard> {
+    use crate::app::ipc::{HeardApp, SoundHeard};
+    use crate::audio::{APP_TRACKS, TRACK_NAMES};
+    use crate::trimmer::waves;
+    if session.audio_tracks <= TRACK_NAMES.len() {
+        bail!("Turn on \"Keep your voice and each app on separate tracks\" first: Snag needs them to hear each one");
+    }
+    let seg_len = session.segment_seconds as f64;
+    let pl = playlist::read(&session.dir)?;
+    let want = (seconds / seg_len).ceil().max(1.0) as usize;
+    let segs: Vec<_> = pl.segments.iter().rev().take(want.min(MAX_CONCAT_FILES - 1)).rev().cloned().collect();
+    if segs.is_empty() {
+        bail!("nothing recorded yet");
+    }
+    let heard: f64 = segs.iter().map(|s| s.duration).sum();
+    let from = segs[0].seq as f64 * seg_len;
+    let names: Vec<&str> = std::iter::once(crate::encode::ffmpeg::INIT_SEGMENT)
+        .chain(segs.iter().map(|s| s.file.as_str()))
+        .collect();
+    let url = concat_url(&names).context("too many buffer files")?;
+    // The microphone, then each app track one app had to itself.
+    let mic = TRACK_NAMES.iter().position(|n| *n == "Microphone").unwrap_or(2);
+    let log = session.app_tracks.lock().map(|l| l.clone()).unwrap_or_default();
+    let mut apps: Vec<(usize, &crate::audio::mixer::AppTrackUse)> = Vec::new();
+    for track in 0..APP_TRACKS - 1 {
+        let uses: Vec<_> = log.iter().filter(|u| u.track == track && u.from <= from + heard && u.to >= from).collect();
+        if let Some(first) = uses.first()
+            && uses.iter().all(|u| u.exe == first.exe)
+        {
+            apps.push((TRACK_NAMES.len() + track, first));
+        }
+    }
+    let streams: Vec<usize> = std::iter::once(mic).chain(apps.iter().map(|(i, _)| *i)).collect();
+    let levels = waves::read_rms(&session.dir, std::ffi::OsStr::new(&url), &streams)?;
+    let loud = |k: usize| levels.get(k).and_then(|l| waves::loudness(&[l]));
+    Ok(SoundHeard {
+        seconds: heard,
+        mic: loud(0),
+        apps: apps
+            .iter()
+            .enumerate()
+            .map(|(k, (_, u))| HeardApp { exe: u.exe.clone(), name: u.name.clone(), loudness: loud(k + 1) })
+            .collect(),
+    })
+}
+
 /// ffmpeg arguments that tag a saved file: the app it came from (as the
 /// title, which the clip library shows) and when it was made.
 pub fn tag_args(app: Option<&str>) -> Vec<String> {

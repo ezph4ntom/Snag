@@ -116,6 +116,9 @@ pub struct Shared {
     pub connected: bool,
     /// Answer to a hotkey capture request: (target, hotkey or None).
     pub captured_hotkey: Option<(String, Option<String>)>,
+    /// Answer to "Balance for me": how loud each source was, or why the
+    /// core couldn't tell.
+    pub sound_heard: Option<Result<crate::app::ipc::SoundHeard, String>>,
     /// Messages for the core, flushed every frame.
     pub outbox: Vec<UiToCore>,
 }
@@ -288,6 +291,7 @@ pub fn run(args: UiArgs) -> Result<()> {
                     status: None,
                     connected: false,
                     captured_hotkey: None,
+                    sound_heard: None,
                     outbox: Vec::new(),
                 },
                 incoming,
@@ -526,6 +530,9 @@ impl App {
                     self.shared.status = Some(s);
                 }
                 CoreToUi::HotkeyCaptured { target, hotkey } => self.shared.captured_hotkey = Some((target, hotkey)),
+                CoreToUi::SoundMeasured { heard, error } => {
+                    self.shared.sound_heard = Some(heard.ok_or_else(|| error.unwrap_or_else(|| "Snag couldn't hear the sound".into())));
+                }
                 CoreToUi::Show { tab, clip, activate } => {
                     self.tab = Tab::parse(&tab);
                     if tab == "uploads" {

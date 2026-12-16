@@ -219,6 +219,93 @@ pub struct SoundTab {
     monitor: Option<Monitor>,
     /// When the last live volume update was sent to the recorder.
     last_live: Option<Instant>,
+    balance: Balance,
+}
+
+/// "Balance for me": the core listens to the last two minutes of the
+/// replay buffer and the volumes are set so every source is about as loud.
+#[derive(Default)]
+struct Balance {
+    /// Asked the core, waiting since.
+    asked: Option<Instant>,
+    /// The choices before and after the last balance (Undo while they're
+    /// still as it left them).
+    done: Option<(AudioSettings, AudioSettings)>,
+    /// What happened, and whether it's a problem (shown amber).
+    note: Option<(String, bool)>,
+}
+
+/// How much of the buffer "Balance for me" listens to.
+const LISTEN_SECONDS: u32 = 120;
+/// Less than this recorded since the volumes last changed is too little to
+/// judge.
+const LISTEN_AT_LEAST: f64 = 20.0;
+
+/// The volumes "Balance for me" sets from what the core heard (`heard`,
+/// recorded with the volumes in `a`): the new choices, and a line saying
+/// what changed and what was left alone; or why it can't.
+fn balanced_volumes(heard: &crate::app::ipc::SoundHeard, a: &AudioSettings) -> Result<(AudioSettings, String), String> {
+    use crate::trimmer::waves::balance;
+    if heard.seconds < LISTEN_AT_LEAST {
+        return Err(format!(
+            "Only {:.0} s recorded since the volumes last changed. Play and talk for a minute, then press it again.",
+            heard.seconds
+        ));
+    }
+    // (name, exe or None for the mic, volume now, loudness as recorded)
+    let mut sources: Vec<(String, Option<String>, f32, Option<f32>)> = Vec::new();
+    if a.record_mic {
+        sources.push(("Microphone".into(), None, a.mic_volume, heard.mic));
+    }
+    for app in heard.apps.iter().filter(|x| a.app_included(&x.exe)) {
+        let name = a.app_choice(&app.exe).map(|c| c.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| app.name.clone());
+        sources.push((name, Some(app.exe.clone()), a.app_volume(&app.exe), app.loudness));
+    }
+    // Judged as heard (with the volumes set now); each may go up to 200 %.
+    let own: Vec<Option<f32>> = sources.iter().map(|(_, _, v, l)| l.filter(|_| *v > 0.0)).collect();
+    let room: Vec<f32> = sources.iter().map(|(_, _, v, _)| AudioSettings::MAX_VOLUME / v.max(0.01)).collect();
+    let minutes = if heard.seconds >= 90.0 { "2 minutes".to_string() } else { format!("{:.0} s", heard.seconds) };
+    let with_sound: Vec<&str> = sources.iter().zip(&own).filter(|(_, l)| l.is_some()).map(|((n, ..), _)| n.as_str()).collect();
+    match with_sound.as_slice() {
+        [] => return Err(format!("Nothing played in the last {minutes}. Play and talk for a minute, then press it again.")),
+        [one] => {
+            return Err(format!("Only {one} had sound in the last {minutes}: nothing to balance it with. Play and talk for a minute, then press it again."));
+        }
+        _ => {}
+    }
+    let volumes: Vec<Option<f32>> = balance(&own, &room)
+        .into_iter()
+        .zip(&sources)
+        .map(|(g, (_, _, v, _))| g.map(|g| ((v * g).clamp(0.05, AudioSettings::MAX_VOLUME) * 100.0).round() / 100.0))
+        .collect();
+    let mut out = a.clone();
+    let (mut changed, mut background, mut silent) = (Vec::new(), Vec::new(), Vec::new());
+    for ((name, exe, old, _), (new, own)) in sources.iter().zip(volumes.into_iter().zip(&own)) {
+        let Some(new) = new else {
+            if own.is_some() { background.push(name.as_str()) } else { silent.push(name.as_str()) }
+            continue;
+        };
+        if (new - old).abs() < 0.005 {
+            continue;
+        }
+        changed.push(format!("{name} {:.0} % to {:.0} %", old * 100.0, new * 100.0));
+        match exe {
+            None => out.mic_volume = new,
+            Some(exe) => {
+                let include = out.app_included(exe);
+                out.apps.retain(|x| &x.exe != exe);
+                out.apps.push(AudioAppChoice { exe: exe.clone(), name: name.clone(), include, volume: new });
+            }
+        }
+    }
+    let mut note = if changed.is_empty() { "Already balanced: nothing to change.".to_string() } else { changed.join(", ") + "." };
+    if !background.is_empty() {
+        note += &format!(" {} stayed as it was: far quieter than the rest (background).", background.join(", "));
+    }
+    if !silent.is_empty() {
+        note += &format!(" {} stayed as it was: no sound lately.", silent.join(", "));
+    }
+    Ok((out, note))
 }
 
 /// Which setting a source row edits.
@@ -396,15 +483,21 @@ impl SoundTab {
     pub fn sources_section(&mut self, ui: &mut egui::Ui, shared: &mut Shared) {
         let snap = self.snapshot();
         let mut a = shared.settings.audio.clone();
+        self.balance_answer(shared, &mut a);
+        let mut ask = false;
         ui.add_enabled_ui(a.record_pc_audio, |ui| {
             section(ui, shared, "Sources", |ui| {
-                ui.checkbox(&mut a.whole_pc, "Whole PC audio (all outputs)");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut a.whole_pc, "Whole PC audio (all outputs)");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ask = self.balance_button(ui, shared, &mut a));
+                });
                 let hint = if a.whole_pc {
                     "Everything on every output. Untick to pick apps one by one."
                 } else {
                     "Only the ticked apps (and the microphone) are recorded."
                 };
                 ui.label(dim(shared, hint).small());
+                self.balance_note(ui, shared, &a);
                 ui.add_space(10.0);
                 let rows = Self::rows(&snap, &a);
                 if rows.len() == 1 && !a.whole_pc {
@@ -430,7 +523,84 @@ impl SoundTab {
                 }
             });
         });
+        if ask {
+            shared.outbox.push(crate::app::ipc::UiToCore::MeasureSound { seconds: LISTEN_SECONDS });
+        }
         self.commit(shared, a);
+    }
+
+    /// "Balance for me" (or "Undo balance" while the volumes are as it set
+    /// them). True: ask the core to listen.
+    fn balance_button(&mut self, ui: &mut egui::Ui, shared: &Shared, a: &mut AudioSettings) -> bool {
+        if let Some((before, after)) = &self.balance.done
+            && after == a
+        {
+            let before = before.clone();
+            if ui.button("Undo balance").on_hover_text("Put the volumes back the way they were").clicked() {
+                *a = before;
+                self.balance = Balance::default();
+            }
+            return false;
+        }
+        let status = shared.status.clone().unwrap_or_default();
+        let why_not = if a.whole_pc {
+            Some("Works when you pick apps one by one (untick Whole PC audio): then each app has a volume of its own.")
+        } else if !a.separate_tracks {
+            Some("Needs \"Keep your voice and each app on separate tracks\" (above): that's how Snag hears each one.")
+        } else if !shared.connected || !status.recording {
+            Some("Turn the replay buffer on first: Snag listens to what it recorded.")
+        } else {
+            None
+        };
+        let waiting = self.balance.asked.is_some();
+        let text = if waiting { "Listening..." } else { "Balance for me" };
+        let b = ui.add_enabled(why_not.is_none() && !waiting, egui::Button::new(text));
+        let tip = why_not.unwrap_or(
+            "Listens to the last 2 minutes Snag recorded and sets the volumes so your voice and each app are about as loud as each other. Works best after you've played and talked for a bit. You can undo it, or still move the sliders.",
+        );
+        let ask = b.on_hover_text(tip).on_disabled_hover_text(tip).clicked();
+        if ask {
+            self.balance.asked = Some(Instant::now());
+            self.balance.note = None;
+        }
+        ask
+    }
+
+    /// The core's answer to "Balance for me": the new volumes go straight
+    /// into the settings (saved, and heard in the recording at once).
+    fn balance_answer(&mut self, shared: &mut Shared, a: &mut AudioSettings) {
+        let Some(asked) = self.balance.asked else {
+            shared.sound_heard = None;
+            return;
+        };
+        let answer = match shared.sound_heard.take() {
+            Some(answer) => answer,
+            None if asked.elapsed() > Duration::from_secs(20) => Err("Snag didn't answer. Try again in a moment.".into()),
+            None => return,
+        };
+        self.balance.asked = None;
+        match answer.and_then(|heard| balanced_volumes(&heard, a)) {
+            Ok((new, note)) => {
+                self.balance.done = (new != *a).then(|| (a.clone(), new.clone()));
+                self.balance.note = Some((note, false));
+                *a = new;
+            }
+            Err(e) => self.balance.note = Some((e, true)),
+        }
+    }
+
+    /// What the last "Balance for me" did (until the volumes change again).
+    fn balance_note(&mut self, ui: &mut egui::Ui, shared: &Shared, a: &AudioSettings) {
+        if let Some((_, after)) = &self.balance.done
+            && after != a
+        {
+            self.balance = Balance::default();
+        }
+        if let Some((note, warn)) = &self.balance.note {
+            ui.add_space(4.0);
+            let color = if *warn { shared.theme.colors.warning.0 } else { shared.theme.colors.text.0 };
+            ui.label(RichText::new(note).color(color).small());
+        }
     }
 
     /// A row on the Sound tab: Record box, name, level meter, value, slider.
@@ -558,6 +728,52 @@ mod tests {
 
     fn apps_mode() -> AudioSettings {
         AudioSettings { whole_pc: false, ..Default::default() }
+    }
+
+    fn heard(seconds: f64, mic: Option<f32>, apps: &[(&str, &str, Option<f32>)]) -> crate::app::ipc::SoundHeard {
+        crate::app::ipc::SoundHeard {
+            seconds,
+            mic,
+            apps: apps
+                .iter()
+                .map(|(exe, name, l)| crate::app::ipc::HeardApp { exe: exe.to_string(), name: name.to_string(), loudness: *l })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn balance_for_me_sets_the_volumes_from_what_was_heard() {
+        // As on the user's PC: mic at 44 %, Discord at 130 %, the game at
+        // 100 % but recorded far quieter, Leanium silent.
+        let mut a = apps_mode();
+        a.mic_volume = 0.44;
+        a.apps.push(AudioAppChoice { exe: "discord.exe".into(), name: "Discord".into(), include: true, volume: 1.3 });
+        let h = heard(120.0, Some(-25.0), &[("discord.exe", "Discord", Some(-37.0)), ("deadlock.exe", "deadlock", Some(-48.0)), ("leanium.exe", "Leanium", None)]);
+        let (new, note) = balanced_volumes(&h, &a).unwrap();
+        // The voice and Discord meet (judged as recorded, at their volumes).
+        let voice = -25.0 + 20.0 * (new.mic_volume / 0.44).log10();
+        let discord = -37.0 + 20.0 * (new.app_volume("discord.exe") / 1.3).log10();
+        assert!((voice - discord).abs() < 0.3, "{voice} {discord} {note}");
+        assert!(new.mic_volume < 0.44, "{note}");
+        // The game is background, Leanium silent: both left as they were.
+        assert_eq!((new.app_volume("deadlock.exe"), new.app_volume("leanium.exe")), (1.0, 1.0));
+        assert!(new.app_choice("deadlock.exe").is_none());
+        assert!(note.contains("Microphone 44 %") && note.contains("deadlock stayed") && note.contains("Leanium stayed"), "{note}");
+        // Discord is still ticked.
+        assert!(new.app_included("discord.exe"));
+
+        // Too little since the volumes changed, or only one source playing:
+        // nothing changes, and it says why.
+        assert!(balanced_volumes(&heard(8.0, Some(-25.0), &[("discord.exe", "Discord", Some(-37.0))]), &a).unwrap_err().contains("8 s"));
+        let e = balanced_volumes(&heard(120.0, Some(-25.0), &[("discord.exe", "Discord", None)]), &a).unwrap_err();
+        assert!(e.contains("Only Microphone had sound in the last 2 minutes"), "{e}");
+        // An unticked app isn't recorded: not counted.
+        a.apps.push(AudioAppChoice { exe: "spotify.exe".into(), name: "Spotify".into(), include: false, volume: 1.0 });
+        let e = balanced_volumes(&heard(60.0, Some(-25.0), &[("spotify.exe", "Spotify", Some(-20.0))]), &a).unwrap_err();
+        assert!(e.contains("in the last 60 s"), "{e}");
+        // Already even: nothing to change.
+        let (_, note) = balanced_volumes(&heard(60.0, Some(-30.0), &[("discord.exe", "Discord", Some(-30.0))]), &a).unwrap();
+        assert!(note.starts_with("Already balanced"), "{note}");
     }
 
     #[test]

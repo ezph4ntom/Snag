@@ -44,10 +44,12 @@ key or combination (Esc cancels).
 - [ ] A mouse side button (Mouse4/Mouse5) as a hotkey
 - [ ] Clips include your voice (microphone) and Discord, even if Discord uses a different output device
 - [ ] Sound tab: untick "Whole PC audio", tick only some apps, and check the next clip has only those
+- [ ] Sound tab: play and talk on Discord for 2 minutes, press "Balance for me": the sliders move, the line under it says what changed, and a clip saved 2 minutes later has your voice and Discord about as loud; pressing it again right away says too little was recorded since; "Undo balance" puts the volumes back
 - [ ] Trimmer: pressing Play also plays the clip's sound
 - [ ] Trimmer: the full-screen button (or F) fills the screen with the clip; the controls hide while it plays and come back when you move the mouse; Esc goes back
 - [ ] Trimmer: drag the Microphone slider to 0 on a clip you talk in, save it: your voice is gone, the game's sound isn't
 - [ ] Trimmer: on a new clip with Discord or Spotify playing, each app has its own row with a waveform; turn one app down, save it: only that app is quieter
+- [ ] Trimmer: "Balance sound" on a clip where you talk quietly over a loud game: the sliders move, and the saved clip has your voice and the game at about the same loudness; "Undo balance" puts them back
 - [ ] Trimmer: one click on the video plays/pauses it; clicking the clip's pictures doesn't move the playhead, clicking the time marks above them does; dragging a handle moves the video with it
 - [ ] Trimmer: click the clip's name to rename it (Enter saves, Esc cancels); a name that's taken turns red
 - [ ] Trimmer: the mouse's back button (or the Library button) goes back to your clips and pauses the clip; the forward button brings the edit back

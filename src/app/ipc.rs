@@ -75,6 +75,30 @@ pub enum CoreToUi {
     /// Result of `UiToCore::CaptureHotkey`: the combination pressed, or
     /// `None` if cancelled (Esc) or timed out.
     HotkeyCaptured { target: String, hotkey: Option<String> },
+    /// Result of `UiToCore::MeasureSound`: how loud each source was, or
+    /// why that couldn't be heard.
+    SoundMeasured { heard: Option<SoundHeard>, error: Option<String> },
+}
+
+/// How loud your voice and each app were in the replay buffer lately
+/// (gated loudness in dB, `trimmer::waves::loudness`; None = no sound),
+/// as recorded, i.e. with the volumes set at the time.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SoundHeard {
+    /// How many seconds were listened to.
+    pub seconds: f64,
+    pub mic: Option<f32>,
+    pub apps: Vec<HeardApp>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HeardApp {
+    /// Lower-case exe name, as the Sound settings know it.
+    pub exe: String,
+    pub name: String,
+    pub loudness: Option<f32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -107,6 +131,10 @@ pub enum UiToCore {
     /// The Sound choices while a fader is dragged: applied to the recording
     /// right away (settings.json is saved once the drag ends).
     LiveAudio { audio: crate::config::AudioSettings },
+    /// "Balance for me": measure how loud each source was over the last
+    /// `seconds` of the buffer recorded with the current volumes (answered
+    /// with `CoreToUi::SoundMeasured`).
+    MeasureSound { seconds: u32 },
 }
 
 /// How hotkey registration went, for the Settings tab and the log.

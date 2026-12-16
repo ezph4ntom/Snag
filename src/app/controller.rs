@@ -46,6 +46,8 @@ pub enum Event {
     /// A long recording was written to the clips folder (or failed).
     RecordingDone(Result<ClipResult, String>),
     ScreenshotDone(Result<PathBuf, String>),
+    /// How loud each sound source was lately ("Balance for me").
+    SoundMeasured(Result<super::ipc::SoundHeard, String>),
     FromUi(UiToCore),
     /// A second `snag.exe` was started: show the window (on this tab).
     ShowUi(String),
@@ -109,6 +111,9 @@ pub struct Controller {
     /// The buffer was asked to start while ffmpeg was missing: start it as
     /// soon as ffmpeg is found.
     start_when_ffmpeg: bool,
+    /// When the Sound choices (volumes...) last changed: "Balance for me"
+    /// only listens to what was recorded since.
+    audio_changed: Instant,
 }
 
 struct FfmpegMissing {
@@ -170,6 +175,7 @@ impl Controller {
             settings_mtime: Settings::file_mtime(),
             ffmpeg_missing: None,
             start_when_ffmpeg: false,
+            audio_changed: Instant::now(),
         }
     }
 
@@ -436,7 +442,25 @@ impl Controller {
             Event::FromUi(UiToCore::LiveAudio { audio }) => {
                 if !audio.needs_restart(&self.settings.audio) {
                     self.audio_selection.set(audio);
+                    self.audio_changed = Instant::now();
                 }
+            }
+            Event::FromUi(UiToCore::MeasureSound { seconds }) => self.measure_sound(seconds),
+            Event::SoundMeasured(result) => {
+                match &result {
+                    Ok(h) => log::info!(
+                        "balance for me: heard {:.0} s; mic {:?} dB; {}",
+                        h.seconds,
+                        h.mic.map(|l| (l * 10.0).round() / 10.0),
+                        h.apps.iter().map(|a| format!("{} {:?}", a.exe, a.loudness.map(|l| (l * 10.0).round() / 10.0))).collect::<Vec<_>>().join(", ")
+                    ),
+                    Err(e) => log::warn!("balance for me: {e}"),
+                }
+                let (heard, error) = match result {
+                    Ok(h) => (Some(h), None),
+                    Err(e) => (None, Some(e)),
+                };
+                self.send_to_ui(&super::ipc::encode(&CoreToUi::SoundMeasured { heard, error }));
             }
             Event::FromUi(UiToCore::Preview { on, smooth, width }) => {
                 use crate::capture::preview::{RATE, SHOWN_W, WANTED};
@@ -659,6 +683,25 @@ impl Controller {
         });
     }
 
+    /// "Balance for me": how loud each source was over the last `seconds`
+    /// of the buffer, but only what was recorded since the volumes last
+    /// changed (earlier sound had other volumes). Measured on a worker
+    /// thread (about a second for two minutes).
+    fn measure_sound(&mut self, seconds: u32) {
+        let Some(rec) = &self.recorder else {
+            let error = Some("The replay buffer is off. Turn it on, play and talk for a minute, then try again.".to_string());
+            self.send_to_ui(&super::ipc::encode(&CoreToUi::SoundMeasured { heard: None, error }));
+            return;
+        };
+        let seconds = f64::from(seconds).min(self.audio_changed.elapsed().as_secs_f64());
+        let session = rec.session.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = crate::buffer::clip::measure_sound(&session, seconds).map_err(|e| format!("{e:#}"));
+            let _ = events.send(Event::SoundMeasured(result));
+        });
+    }
+
     fn screenshot(&mut self) {
         let dir = self.settings.screenshots_dir.clone();
         let events = self.events.clone();
@@ -870,6 +913,9 @@ impl Controller {
         // Which apps/devices are recorded changes live; only turning audio
         // on/off or its bitrate needs a restart.
         self.audio_selection.set(self.settings.audio.clone());
+        if old.audio != self.settings.audio {
+            self.audio_changed = Instant::now();
+        }
         let needs_restart = old.video != self.settings.video
             || old.audio.needs_restart(&self.settings.audio)
             || old.buffer_seconds != self.settings.buffer_seconds

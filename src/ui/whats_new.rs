@@ -26,6 +26,14 @@ pub struct Notes {
 /// Newest first. The top entry must be the current version (tested).
 pub const HISTORY: &[Notes] = &[
     Notes {
+        version: "0.9.1",
+        new: &[
+            "Clip editor: Balance sound makes your voice and each app about as loud as each other in one click. You can undo it or still move the sliders.",
+            "Sound tab: Balance for me listens to the last 2 minutes Snag recorded and sets your volumes so your voice and each app are about as loud as each other.",
+        ],
+        fixed: &[],
+    },
+    Notes {
         version: "0.9.0",
         new: &[
             "A new clip editor that fills the window: a bigger video, and a row for each sound with its app's icon, its volume and its waveform.",
