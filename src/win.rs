@@ -12,7 +12,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Process priority classes (from WinBase.h).
 pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-pub const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+pub const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
 
 /// UTF-16, NUL-terminated copy of a string for passing to `W` Win32 APIs.
 pub fn to_wide(s: &str) -> Vec<u16> {

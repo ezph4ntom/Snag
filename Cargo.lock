@@ -2842,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "snag"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "eframe",
@@ -2857,6 +2857,7 @@ dependencies = [
  "ureq",
  "windows",
  "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]

@@ -45,13 +45,11 @@ pub struct ClipResult {
 /// `app`: the game/program the clip came from, stored as the file's title.
 pub fn save_clip(session: &Session, pressed_at: Instant, seconds: f64, out_dir: &Path, app: Option<&str>) -> Result<ClipResult> {
     let started = Instant::now();
-    let stream_start = session.start_instant().context("the replay buffer hasn't started recording yet")?;
+    // Stream time of the key press.
+    let t_press = session.stream_time(pressed_at).context("the replay buffer hasn't started recording yet")?;
     let seg_len = session.segment_seconds as f64;
     let mut warnings = Vec::new();
 
-    // Stream time of the key press (frame n is at n / fps; the pacer locks
-    // frames to the wall clock, so wall time maps 1:1 to stream time).
-    let t_press = pressed_at.saturating_duration_since(stream_start).as_secs_f64();
     let last_needed = (t_press / seg_len).floor() as u64;
     let first_needed = ((t_press - seconds).max(0.0) / seg_len).floor() as u64;
 

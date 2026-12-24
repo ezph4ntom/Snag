@@ -562,3 +562,82 @@ fn timeline_pictures_show_their_moment() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// While a clip plays, the graphics card takes over decoding: every frame
+/// comes once, in order, and looks the same as before.
+#[test]
+#[ignore = "needs ffmpeg and ~20 seconds; run with --ignored"]
+fn the_graphics_card_takes_over_frame_for_frame() {
+    use snag::trimmer::player::Decoder;
+    let root = std::env::temp_dir().join(format!("snag-relay-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let ffmpeg = || std::process::Command::new(snag::paths::ffmpeg_exe());
+    let (w, h) = (320usize, 180usize);
+    for (name, codec) in [("h264", vec!["-c:v", "libx264", "-preset", "ultrafast", "-bf", "2"]), ("hevc", vec!["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=none"])] {
+        let clip = root.join(format!("{name}.mp4"));
+        let ok = ffmpeg()
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=60:d=6,hue=H=t/3"])
+            .args(&codec)
+            .args(["-g", "60", "-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let probe = probe(&clip).unwrap();
+        let n = probe.frame_count();
+        assert_eq!(n, 360);
+        let plain = ffmpeg()
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(&clip)
+            .args(["-vf", &format!("scale={w}:{h}:flags=bilinear"), "-fps_mode", "passthrough", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
+            .output()
+            .unwrap()
+            .stdout;
+        let plain: Vec<&[u8]> = plain.chunks_exact(w * h * 4).collect();
+        assert_eq!(plain.len(), n);
+
+        // From the start, and from the middle of a group of pictures.
+        for start in [0usize, 97] {
+            let mut d = Decoder::start(&probe, start, (w as u32, h as u32)).unwrap();
+            let t0 = Instant::now();
+            let (mut next, mut gpu_from, mut worst) = (start, None, 0.0f64);
+            // How long the switch holds up the window, and the frames after it.
+            let (mut switch_ms, mut late_ms) = (0.0, 0.0f64);
+            while next < n {
+                assert!(t0.elapsed() < Duration::from_secs(20), "{name}: stuck at frame {next}");
+                d.playing(&probe, n - 1);
+                // At the clip's speed, as the editor asks for them.
+                let due = start + (t0.elapsed().as_secs_f64() * 60.0) as usize;
+                let asked = Instant::now();
+                match (next <= due).then(|| d.try_next()).flatten() {
+                    Some(f) => {
+                        let took = asked.elapsed().as_secs_f64() * 1000.0;
+                        let late = (t0.elapsed().as_secs_f64() - (next - start) as f64 / 60.0) * 1000.0;
+                        if d.on_gpu() && gpu_from.is_none() {
+                            switch_ms = took;
+                        }
+                        if gpu_from.is_none_or(|g| next < g + 10) && next >= start + 50 {
+                            late_ms = late_ms.max(late);
+                        }
+                        assert_eq!(f.index, next, "{name}: frames come in order");
+                        let diff = |i: usize| f.rgba.iter().zip(plain[i]).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / f.rgba.len() as f64;
+                        let own = diff(next);
+                        worst = worst.max(own);
+                        assert!(own < 1.5, "{name}: frame {next} differs by {own:.2} (graphics card: {})", d.on_gpu());
+                        for other in [next.wrapping_sub(1), next + 1] {
+                            assert!(other >= n || own < diff(other), "{name}: frame {next} shows frame {other}");
+                        }
+                        if d.on_gpu() && gpu_from.is_none() {
+                            gpu_from = Some(next);
+                        }
+                        next += 1;
+                    }
+                    None => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+            println!("{name} from {start}: taken over at frame {gpu_from:?}, the switch took {switch_ms:.1} ms, frames around it at most {late_ms:.1} ms late, largest difference {worst:.3} of 255, {:.2} s", t0.elapsed().as_secs_f64());
+            assert!(gpu_from.is_some_and(|f| f < start + 180), "{name}: never taken over");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

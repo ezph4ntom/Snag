@@ -122,6 +122,7 @@ fn monitor_main(out: Arc<Mutex<Snapshot>>, view: Arc<AtomicU8>, ctx: egui::Conte
     let decay = |old: f32, new: f32| new.max(old * 0.8);
     // What the window was last woken up for.
     let mut shown: Option<Snapshot> = None;
+    let mut had_meters = false;
     loop {
         let meters = match view.load(Ordering::Relaxed) {
             v if v == LevelView::Meters as u8 => true,
@@ -133,10 +134,14 @@ fn monitor_main(out: Arc<Mutex<Snapshot>>, view: Arc<AtomicU8>, ctx: egui::Conte
                 continue;
             }
         };
+        if meters != had_meters {
+            had_meters = meters;
+            last_list = None; // the devices' meters are only opened to be shown
+        }
         if last_list.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             last_list = Some(Instant::now());
             let lv = |d: devices::RenderDevice| {
-                let m = devices::device_meter(&d.id);
+                let m = meters.then(|| devices::device_meter(&d.id)).flatten();
                 (Level { id: d.id, name: d.name, is_default: d.is_default, peak: 0.0 }, m)
             };
             outputs = devices::render_devices().unwrap_or_default().into_iter().map(lv).collect();

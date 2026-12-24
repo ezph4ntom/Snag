@@ -86,7 +86,7 @@ pub fn capture_once(monitor: isize, window: Option<isize>, capture_cursor: bool)
             let (tex, w, h) = frame_texture(&frame)?;
             // Reuse the converter's BGRA readback path; the NV12 side is unused.
             let mut conv = Nv12Converter::new(&d3d, w, h, 64, 64)?;
-            conv.submit(&tex, w, h)?;
+            conv.submit(&tex, w, h, 0)?;
             let _ = frame.Close();
             return conv.read_input_bgra();
         }

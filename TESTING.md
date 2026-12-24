@@ -29,7 +29,7 @@ Requirements: Windows 10 (version 1903+) or Windows 11, any GPU with up-to-date 
 | Play a game for a minute, press **Ctrl+F10** | The last 30 seconds (video + PC sound) are saved to `Videos\Snag`, with a chime |
 | Press **Ctrl+F11** | A screenshot is saved to `Pictures\Snag` |
 | Left-click the tray icon | Opens the window: clips + trimmer, settings, quality, themes |
-| Right-click the tray icon | Start/stop recording, open the clips folder, quit |
+| Right-click the tray icon | Opens the menu: turn the replay buffer or a recording on and off, open the clips folder or the settings, quit |
 
 Hotkeys can be changed in **Settings**: click a hotkey and press **any**
 key or combination (Esc cancels).
@@ -72,6 +72,6 @@ Open an **Issue** in the repository (Issues tab → New issue) and pick
    `snag.exe --detect` in a terminal and paste the output.
 3. What you did, what you expected, what happened. A short clip of the problem helps a lot.
 
-To quit Snag: right-click the tray icon → **Quit Snag**. To uninstall:
+To quit Snag: right-click the tray icon → **Quit**. To uninstall:
 delete the folder, plus `%APPDATA%\Snag` (settings) and
 `%LOCALAPPDATA%\Snag` (logs).

@@ -357,9 +357,10 @@ pub fn apply(ctx: &egui::Context, theme: &Theme, fonts_changed: bool) {
 
 /// DM Sans, the UI typeface (SIL Open Font License, see
 /// assets/fonts/DMSans-OFL.txt). Built into the exe so the UI always has
-/// it: Medium for all text, Bold for headings and the wordmark.
-static DM_SANS_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/DMSans-Medium.ttf");
-static DM_SANS_BOLD: &[u8] = include_bytes!("../../assets/fonts/DMSans-Bold.ttf");
+/// it: Medium for all text, Bold for headings and the wordmark. (The tray
+/// menu draws with them too.)
+pub static DM_SANS_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/DMSans-Medium.ttf");
+pub static DM_SANS_BOLD: &[u8] = include_bytes!("../../assets/fonts/DMSans-Bold.ttf");
 
 /// Font family for headings and the "snag" wordmark.
 pub fn brand_bold_family() -> FontFamily {

@@ -52,7 +52,15 @@ fn record(name: &str, source: Source) {
     if std::env::var_os("SNAG_USAGE_PREVIEW").is_some() {
         snag::capture::preview::WANTED.store(true, Ordering::Relaxed);
     }
-    let rec = Recorder::start(cfg, factory, None).expect("recorder");
+    // SNAG_USAGE_AUDIO=1: also the PC's sound with a track per app, as Snag
+    // records it by default (never the microphone).
+    let audio = std::env::var_os("SNAG_USAGE_AUDIO").map(|_| {
+        let choice = snag::config::AudioSettings { record_mic: false, ..Default::default() };
+        let shared = snag::audio::mixer::SharedSelection::new(choice);
+        Box::new(move || Box::new(snag::audio::mixer::MixSource::new(shared)) as Box<dyn snag::audio::AudioSource>)
+            as snag::audio::AudioSourceFactory
+    });
+    let rec = Recorder::start(cfg, factory, audio).expect("recorder");
     let s = rec.session.clone();
     wait_for("recording to start", 10, || s.start_instant().is_some());
     println!("USAGE-START {name} pid {} encoder {:?}", std::process::id(), enc.kind);

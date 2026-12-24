@@ -26,6 +26,16 @@ pub struct Notes {
 /// Newest first. The top entry must be the current version (tested).
 pub const HISTORY: &[Notes] = &[
     Notes {
+        version: "0.9.2",
+        new: &[
+            "A new menu when you right-click the tray icon, in your theme's colors: replay buffer, record, clips folder and settings.",
+            "Playing a clip in the editor uses about half the processor time.",
+        ],
+        fixed: &[
+            "Far fewer dropped frames when a game keeps the processor busy or fills the graphics card's memory. The live preview is now a tenth of a second behind; sound and picture in clips still line up.",
+        ],
+    },
+    Notes {
         version: "0.9.1",
         new: &[
             "Clip editor: Balance sound makes your voice and each app about as loud as each other in one click. You can undo it or still move the sliders.",

@@ -108,6 +108,15 @@ fn records_only_the_chosen_window() {
     println!("reopened: {c5:?}");
     assert!(is_green(c5), "reopened: expected green, got {c5:?}");
 
+    // Screenshots: from the running recorder, and on their own.
+    let hwnd = target.as_ref().unwrap().hwnd;
+    for (how, img) in [("recorder", rec.screenshot().unwrap()), ("on its own", snag::capture::screenshot::capture_once(0, Some(hwnd), false).unwrap())] {
+        let at = ((img.height / 2 * img.width + img.width / 2) * 4) as usize;
+        let c = [img.data[at + 2] as f64, img.data[at + 1] as f64, img.data[at] as f64];
+        println!("screenshot ({how}): {}x{} {c:?}", img.width, img.height);
+        assert!(is_green(c), "screenshot ({how}): expected green, got {c:?}");
+    }
+
     assert!(s.is_running(), "recorder error: {:?}", s.error());
     rec.stop();
     drop(target);

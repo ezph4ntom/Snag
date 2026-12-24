@@ -20,7 +20,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 
 use super::{AudioSink, EncoderConfig, EncoderKind, Nv12Frame, VideoEncoder};
-use crate::win::{ABOVE_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
+use crate::win::{CREATE_NO_WINDOW, HIGH_PRIORITY_CLASS};
 
 /// File names inside a session folder (see the contract in `encode/mod.rs`).
 pub const PLAYLIST: &str = "buffer.m3u8";
@@ -326,10 +326,11 @@ impl FfmpegHlsEncoder {
 
         let ffmpeg = crate::paths::ffmpeg_exe();
         let mut cmd = std::process::Command::new(ffmpeg);
-        // Hardware encoders barely use the CPU, so above-normal priority costs
-        // the game nothing and protects us from being starved. x264 does real
-        // CPU work, so it runs at normal priority to not slow the game.
-        let priority = if cfg.kind.is_hardware() { ABOVE_NORMAL_PRIORITY_CLASS } else { 0 };
+        // Hardware encoders barely use the CPU, so high priority costs the
+        // game nothing and protects us from being starved by one that runs
+        // every core at raised priority (measured: tests/gpu_load.rs). x264
+        // does real CPU work, so it runs at normal priority to not slow the game.
+        let priority = if cfg.kind.is_hardware() { HIGH_PRIORITY_CLASS } else { 0 };
         let (hw_args, filters) = input_path_args(cfg.kind, cfg.gpu_upload);
         // Drop the priming frames (and the matching audio) and restart
         // timestamps at 0, so frame 0 and audio sample 0 are the same instant.

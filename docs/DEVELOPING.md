@@ -143,12 +143,14 @@ are in `.github/ISSUE_TEMPLATE`).
 ```powershell
 cargo test                                                         # unit tests (fast)
 cargo test --release --test reliability -- --ignored --nocapture   # 50-clip tests (~2 min)
-cargo test --release --test trimmer -- --ignored --nocapture --test-threads=1 # trim exactness, preview sound, joins, separate tracks, HEVC, timeline pictures (~90 s)
-cargo test --release --test recording -- --ignored --nocapture     # long recordings: snapshot + stop (~15 s)
+cargo test --release --test trimmer -- --ignored --nocapture --test-threads=1 # trim exactness, preview sound, joins, separate tracks, HEVC, timeline pictures, the graphics card taking over playback (~2 min)
+cargo test --release --test recording -- --ignored --nocapture     # long recordings: snapshot + stop; the capture delay keeps sound in sync (~30 s)
 cargo test --release --test audio_capture -- --ignored --nocapture # apps on two devices, mic, app tracks (plays quiet tones; saves app icons in the real %LOCALAPPDATA%\Snag\icons)
 cargo test --release --test window_capture -- --ignored --nocapture # "only this app": covered, minimized, resized (stretched), closed, reopened (~20 s)
 cargo test --release --test window_gone -- --ignored --nocapture --test-threads=1 # the app's window hidden, hung, busy but drawing, destroyed, process killed/exited, leftovers (~2 min)
 cargo test --release --test usage -- --ignored --nocapture --exact record_monitor # 1080p60 for a minute; measure CPU/GPU/memory from outside
+cargo test --release --test gpu_load -- --ignored --nocapture      # frame rate while a pretend game uses the whole graphics card, its memory, every CPU thread (~80 s, close games)
+cargo test --release --lib -- --ignored tray_menu_timing --nocapture # how long the tray menu takes to open and redraw
 cargo test --lib -- --ignored hover_preview --nocapture             # the Clips tab's hover preview: first frame, no stall between bits, ffmpeg gone on drop (~10 s)
 ```
 
@@ -159,7 +161,9 @@ CPU time, memory and handles, and the `Win32_PerfFormattedData_GPUPerformanceCou
 WMI counters (locale independent) for its pid and its ffmpeg child, while
 it runs. `SNAG_TEST_HEVC=1` runs the 50-clip tests in
 HEVC. `SNAG_USAGE_PREVIEW=1` also makes Live-tab preview frames (not
-while Snag itself runs: they go to its real preview block).
+while Snag itself runs: they go to its real preview block);
+`SNAG_USAGE_AUDIO=1` also records the PC's sound with a track per app
+(never the microphone; saves app icons like `audio_capture`).
 
 * `fifty_clips_synthetic`: records a synthetic 1080p60 source whose every
   frame carries a barcode of its frame number, plus a beep at every whole
@@ -185,7 +189,7 @@ average save time 0.65 s. Trims: frame-exact in both modes, audio kept in sync.
 
 | Process | Contains | Why |
 |---|---|---|
-| `snag.exe` (core) | tray icon, hotkeys, focus tracking, capture, audio, replay buffer | always running, so it has no window, no GPU UI context, no fonts |
+| `snag.exe` (core) | tray icon, hotkeys, focus tracking, capture, audio, replay buffer | always running, so it has no window, no GPU UI context, no fonts (its tray menu creates its small window and loads the fonts when it opens, and frees them when it closes) |
 | `snag.exe --ui` | egui window: trimmer, settings, quality, themes | started on demand, exits when closed. An egui window costs ~80 MB, which only matters while you're looking at it |
 | `ffmpeg.exe` (sidecar) | H.264 (or HEVC) + AAC encoding, segment writing | v1 encoder; swappable (see below) |
 
@@ -198,8 +202,8 @@ The core and UI talk over the UI's stdin/stdout, one JSON message per line
  Windows Graphics Capture        GPU (Direct3D 11)                     CPU                 ffmpeg
  ------------------------   -------------------------------   --------------------   ------------------------
  frame when screen changes ->  copy -> video processor:      ->  read back NV12   ->  upload to encoder GPU
- (newest only, mailbox)        BGRA -> NV12, stretch to fill     (1 frame behind,     NVENC/AMF/QSV/x264
-                                                                 never stalls)        + AAC audio
+ (newest only, mailbox)        BGRA -> NV12, stretch to fill     (0.1 s behind,       NVENC/AMF/QSV/x264
+                                                                 never waits)         + AAC audio
                                      ^                                                -> 1 s fMP4 segments
                          pacer thread: exactly `fps` ticks/s                             (rolling, on disk)
  WASAPI loopback (PC audio) -> audio thread: packets placed on the same clock -----^ (named pipe, WAV)
@@ -209,6 +213,16 @@ The core and UI talk over the UI's stdin/stdout, one JSON message per line
   D3D11 video processor, fixed-function hardware). Only the final
   encoder-sized NV12 image (1.5 bytes/pixel instead of 4) is read back,
   because ffmpeg runs as a separate process.
+* **Never waiting for the card** (`capture/convert.rs`): a picture is read
+  back a fixed number of ticks after it was converted (`delay_ticks`: 6 up
+  to 1920x1200, 3 above), with `D3D11_MAP_FLAG_DO_NOT_WAIT`. A game that
+  holds the card for a few frames then costs nothing; only a picture that
+  isn't there after that delay repeats the last one. The staging textures
+  ask to stay in video memory when it runs over. The pacer, writer and
+  audio threads run time-critical (`run_on_time`), a hardware encoder's
+  ffmpeg at high priority: they do little, but must do it on time.
+  `core.log` gets one line a minute while frames drop, with the longest
+  waits. `tests/gpu_load.rs` measures all this.
 * **Constant frame rate**: the pacer thread ticks at exactly `fps`, locked
   to the wall clock (tick *n* is at `start + n/fps`). Each tick emits the
   newest frame, or repeats the last one if the screen didn't change. If the
@@ -221,8 +235,8 @@ The core and UI talk over the UI's stdin/stdout, one JSON message per line
   played (the same performance-counter clock as the video ticks), so it's
   written at exactly the matching position. When nothing plays, Windows
   delivers no audio at all; those stretches are filled with silence so the
-  track stays continuous. Audio is delayed by the video's one-frame capture
-  latency so sound lines up with the picture.
+  track stays continuous. Audio is delayed by exactly the video's delay
+  (`FrameSource::latency_ticks`) so sound lines up with the picture.
 * **Which apps** (when not recording the whole PC): the user's last choice
   per exe (`settings.audio.apps`, kept after the app closes), and ticked
   for an app never chosen for (`AudioSettings::app_included`; Snag's own
@@ -268,6 +282,10 @@ The core and UI talk over the UI's stdin/stdout, one JSON message per line
   encoders: software x265 costs too much CPU while gaming. Measured on an RTX 3070 Ti: equal
   quality (VMAF) needs about 90 % of the bitrate, at 75 % it loses 0.5-1.5
   points, far below what the eye can see.
+* **Playback** (`trimmer/player.rs`): the CPU decodes the first picture
+  (~70 ms, for stepping and scrubbing); while a clip plays, a second ffmpeg
+  starts on the graphics card a second ahead and takes over frame for
+  frame (less than half the CPU time). If it can't, the CPU goes on.
 * **Timeline pictures** (`trimmer/filmstrip.rs`): a below-normal-priority
   worker decodes at most 40 keyframes at thumbnail size, once per opened
   clip: in one ffmpeg run up to 120 keyframes, else with one seek each, so
@@ -348,7 +366,7 @@ ffmpeg details that matter (all measured; see comments in `src/encode/ffmpeg.rs`
 | `encode/` | `VideoEncoder` trait, ffmpeg sidecar, encoder detection | 1 capture |
 | `buffer/` | pacer + recorder + audio thread, frame sources, HLS playlist, clip saving | 2 buffer + clips |
 | `audio/` | WASAPI loopback capture, mixing (volumes up to 200 %: boosted sources get a soft limiter, `mixer::boost`; microphone, PC sound and each app kept apart for separate tracks, `TrackMixer`; app icons, `icons.rs`), test beep source. The Sound tab's "Balance for me" (`ui/sound_tab.rs` `balanced_volumes`) asks the core (`UiToCore::MeasureSound`) to measure the microphone and each app track over the last 2 minutes of the replay buffer recorded since the volumes last changed (`buffer::clip::measure_sound`, `waves::read_rms` on a `concat:` of the buffer files, about 1 s), then sets the volumes with the editor's `waves::balance` | audio |
-| `hotkeys/`, `app/` | hotkey parsing/registration, keyboard hook; core process (tray, focus hook, controller, IPC) | 3 hotkeys |
+| `hotkeys/`, `app/` | hotkey parsing/registration, keyboard hook; core process (tray, focus hook, controller, IPC). The tray icon's menu (`app/tray_menu.rs`) is a small popup window in the colors of the user's theme, drawn in software with Direct2D/DirectWrite; the controller sends it a `MenuState` with every tray update, so it changes while it's open. Pictures of it in every theme, state and scaling: `SNAG_MENU_SHOTS=<folder> cargo test --lib tray_menu_pictures -- --ignored` | 3 hotkeys |
 | `sound.rs` | clip sound via `PlaySound` (no audio thread while idle) | 3 hotkeys |
 | `trimmer/`, `ui/trimmer_tab.rs` | probe (frame times from the MP4 index, `mp4index.rs`), preview decoder, fast/precise export of an edit (pieces of one or more clips: one trimmed clip, one joined `_edit` clip via the concat demuxer with per-part `duration`/`outpoint` so video stays frame-exact at joins, or one file per piece); the clip editor, which takes the whole window (`TrimmerTab::top_bar` in `chrome::bare_title_bar`: Library, the clip's name (click to rename), the save buttons and the saving progress / result / "Overwrite original?" in place; `TrimmerTab::body`: the video (click plays, double-click goes full screen), the player row, tools (undo/redo, split, start/end here, remove, piece chips, Fast/Precise, Add clip), time marks (click or drag moves the playhead), the clip's pictures (`filmstrip.rs`; a click only selects a piece, dragging a handle trims and moves the playhead with it) and a row per sound track with the app's own icon, its volume and a waveform in the icon's color (`waves.rs`, `Mix`); "Balance sound" sets those volumes so every track is about as loud as the others over the kept parts (`waves::loudness`: EBU R128-style gated loudness from the RMS levels the waveform reader already keeps, so no extra ffmpeg run; `balance`: the tracks' average, lowered by up to 6 dB when a quiet track can't be raised that far; a track more than 15 dB under the loudest counts as background and is left alone; the button then offers "Undo balance" until a slider moves); undo/redo of every change to the pieces; a full-screen player (`fullscreen_ui`: the window goes full screen, `chrome::set_fullscreen` turns off the resize edges, a seek bar over the whole edit, controls that hide while playing)). Leaving the editor parks it (`park`: paused, files released, the edit kept for Forward or reopening the same clip) | 4 trimmer |
 | `library.rs`, `ui/library_tab.rs`, `ui/hover_preview.rs` | clip library (favorites, collections, upload records and the "App names" switch in `library.json`), cards (title: file name or the app it came from, click to see the other; right-click: upload to Streamable or Litterbox), thumbnails, a silent preview on the thumbnail while the mouse rests on it (`hover_preview.rs`: 3 to 6 short bits from across the clip, one ffmpeg per bit with the graphics card's decoder when there is one, the next bit started while one plays, killed when the mouse leaves), delete to the Recycle Bin (any listed video directly in the clips folder or an added folder, `library::deletable`), Uploads list (each upload keeps its own picture in `thumbs\uploads`, so it stays after the clip is deleted; for older Streamable uploads whose clip is gone it's downloaded once from Streamable's public video info, `streamable::picture`; Litterbox has none; Forget / Remove expired delete it), Streamable login | library |

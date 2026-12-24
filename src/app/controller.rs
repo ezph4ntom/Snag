@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use super::ipc::{CoreStatus, CoreToUi, UiToCore};
+use super::tray_menu::{BufferState, MenuState, RecordState};
 use super::{MainRequest, post_to_main};
 use crate::buffer::clip::{ClipResult, save_clip};
 use crate::buffer::source::{FrameSource, Source, WgcSource, WindowTarget};
@@ -22,9 +23,7 @@ use crate::config::{AfterClip, CaptureMode, RecordMode, Settings};
 
 #[derive(Debug, Clone, Copy)]
 pub enum TrayAction {
-    SaveClip,
     Record,
-    Screenshot,
     ToggleBuffer,
     OpenClipsFolder,
     OpenTrimmer,
@@ -317,12 +316,8 @@ impl Controller {
 
     fn handle(&mut self, ev: Event) {
         match ev {
-            Event::Hotkey(crate::hotkeys::ID_CLIP) | Event::Tray(TrayAction::SaveClip) | Event::FromUi(UiToCore::SaveClip) => {
-                self.save_clip()
-            }
-            Event::Hotkey(crate::hotkeys::ID_SCREENSHOT)
-            | Event::Tray(TrayAction::Screenshot)
-            | Event::FromUi(UiToCore::Screenshot) => self.screenshot(),
+            Event::Hotkey(crate::hotkeys::ID_CLIP) | Event::FromUi(UiToCore::SaveClip) => self.save_clip(),
+            Event::Hotkey(crate::hotkeys::ID_SCREENSHOT) | Event::FromUi(UiToCore::Screenshot) => self.screenshot(),
             Event::Hotkey(crate::hotkeys::ID_RECORD) | Event::Tray(TrayAction::Record) | Event::FromUi(UiToCore::Record) => {
                 self.record_button()
             }
@@ -793,6 +788,7 @@ impl Controller {
         if self.recording.as_ref().is_some_and(|r| r.ended()) {
             log::info!("the replay buffer stopped under a recording; saving it");
             self.finish_recording(false);
+            self.update_tray();
         }
         if self.want_recording && self.recording.is_none() {
             let session = self.recorder.as_ref().filter(|r| r.session.start_instant().is_some()).map(|r| r.session.clone());
@@ -951,17 +947,30 @@ impl Controller {
         post_to_main(MainRequest::UpdateTray {
             recording,
             tooltip,
-            clip_key: self.settings.hotkeys.clip.clone(),
-            shot_key: self.settings.hotkeys.screenshot.clone(),
-            record_label: {
-                let key = &self.settings.hotkeys.record;
-                match (self.settings.recording.mode, self.recording.is_some()) {
-                    (RecordMode::Manual, true) => format!("Stop recording\t{key}"),
-                    (RecordMode::Manual, false) => format!("Start recording\t{key}"),
-                    (RecordMode::WholeSession, _) => format!("Save session so far\t{key}"),
-                }
-            },
+            menu: self.menu_state(),
         });
+    }
+
+    /// What the tray menu shows.
+    fn menu_state(&self) -> MenuState {
+        // Off, but about to run by itself (after an error, or ffmpeg missing).
+        let starts_soon = self.restart_at.is_some() || self.start_when_ffmpeg;
+        MenuState {
+            buffer: match &self.recorder {
+                Some(_) => BufferState::On,
+                None if self.start_when_ffmpeg => BufferState::NeedsFfmpeg,
+                None => BufferState::Off,
+            },
+            buffer_seconds: self.settings.buffer_seconds,
+            record: match (self.settings.recording.mode, &self.recording) {
+                (RecordMode::WholeSession, _) => RecordState::Session { saving: self.saving_recordings > 0 },
+                (RecordMode::Manual, Some(r)) if self.want_recording => RecordState::Recording(r.started),
+                (RecordMode::Manual, None) if self.want_recording && (self.recorder.is_some() || starts_soon) => RecordState::Starting,
+                (RecordMode::Manual, _) => RecordState::Idle,
+            },
+            record_key: crate::hotkeys::display(&self.settings.hotkeys.record),
+            theme: self.settings.theme.clone(),
+        }
     }
 
     // ---- UI process ----------------------------------------------------
@@ -1012,6 +1021,9 @@ impl Controller {
     }
 
     fn send_status(&mut self) {
+        if self.ui.is_none() {
+            return; // no window open: nobody to tell
+        }
         let line = super::ipc::encode(&CoreToUi::Status(self.status()));
         self.send_to_ui(&line);
     }

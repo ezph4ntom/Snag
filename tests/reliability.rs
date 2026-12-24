@@ -105,7 +105,10 @@ fn run(
         assert!(warm.elapsed() < Duration::from_secs(20), "recorder never started");
         std::thread::sleep(Duration::from_millis(50));
     }
-    std::thread::sleep(Duration::from_millis(500));
+    // And a second more: the recording's first `delay_ticks` pictures are from
+    // the warm-up, which asks faster than the screen changes, so one of them
+    // can be a repeat. No clip may start with those.
+    std::thread::sleep(Duration::from_millis(1600));
 
     // Verify on two worker threads, either while we keep saving (extra CPU
     // load as a stress test) or after recording stops.

@@ -108,7 +108,12 @@ pub struct MixSource {
     failed_apps: std::collections::HashSet<u32>,
     /// The apps seen so far, by exe path (their icon is saved once).
     known_apps: HashMap<std::path::PathBuf, Arc<super::AppId>>,
+    /// The last answer of `nested`: for which processes, when, which ones.
+    nested: Option<(Vec<u32>, Instant, Vec<u32>)>,
 }
+
+/// How long `MixSource::nested` keeps its answer for the same processes.
+const NESTED_FOR: Duration = Duration::from_secs(30);
 
 /// `s` without its volumes (see `MixSource::structure`).
 fn structure_of(s: &AudioSettings) -> AudioSettings {
@@ -137,6 +142,7 @@ impl MixSource {
             device_of_key: HashMap::new(),
             failed_apps: Default::default(),
             known_apps: HashMap::new(),
+            nested: None,
         }
     }
 
@@ -235,10 +241,9 @@ impl MixSource {
         if self.per_app_ok != Some(false) {
             // A process inside another captured process's tree is already
             // included in that capture.
-            let parents = devices::parent_pids();
-            let roots: Vec<u32> = pids.iter().map(|p| p.0).collect();
+            let nested = self.nested(pids.iter().map(|p| p.0).collect());
             for (pid, app, gain, _) in &pids {
-                if roots.iter().any(|r| r != pid && devices::is_descendant(*pid, *r, &parents)) {
+                if nested.contains(pid) {
                     continue;
                 }
                 out.push(Want { key: format!("pid:{pid}"), label: app.name.clone(), gain: *gain, app: Some(app.clone()) });
@@ -274,12 +279,31 @@ impl MixSource {
             apps.push((sess.pid, self.app_id(&path), gain));
         }
         // A process inside another captured one's tree is in that capture.
-        let parents = devices::parent_pids();
-        let roots: Vec<u32> = apps.iter().map(|a| a.0).collect();
+        let nested = self.nested(apps.iter().map(|a| a.0).collect());
         apps.into_iter()
-            .filter(|(pid, _, _)| !roots.iter().any(|r| r != pid && devices::is_descendant(*pid, *r, &parents)))
+            .filter(|(pid, _, _)| !nested.contains(pid))
             .map(|(pid, app, gain)| Want { key: format!("app:{pid}"), label: app.name.clone(), gain, app: Some(app) })
             .collect()
+    }
+
+    /// Which of `pids` run inside another one's process tree. Going through
+    /// every process on the PC is most of a refresh's work, so it's done
+    /// again only for other processes, or now and then.
+    fn nested(&mut self, pids: Vec<u32>) -> Vec<u32> {
+        if pids.len() < 2 {
+            return Vec::new();
+        }
+        if let Some((of, at, found)) = &self.nested
+            && *of == pids
+            && at.elapsed() < NESTED_FOR
+        {
+            return found.clone();
+        }
+        let parents = devices::parent_pids();
+        let inside = |pid: &u32| pids.iter().any(|r| r != pid && devices::is_descendant(*pid, *r, &parents));
+        let found: Vec<u32> = pids.iter().copied().filter(inside).collect();
+        self.nested = Some((pids, Instant::now(), found.clone()));
+        found
     }
 
     fn refresh(&mut self) {

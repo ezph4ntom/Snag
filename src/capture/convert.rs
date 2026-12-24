@@ -4,21 +4,44 @@
 //! video players use for scaling), so conversion costs almost no shader time
 //! and doesn't compete with the game's rendering much.
 //!
-//! Readback is pipelined by one frame: `submit()` queues GPU work and returns
-//! immediately; the *next* tick's `read_pending()` maps the result, which the
-//! GPU finished long ago. Mapping in the same tick would stall the CPU until
-//! the GPU caught up, which under a heavy game can take several milliseconds.
+//! Readback is pipelined: `submit()` queues GPU work and returns immediately,
+//! and `read_pending()` collects the result a fixed number of ticks later
+//! ([`delay_ticks`]; the recorder delays the sound by the same time). The GPU
+//! normally needs under 1 ms, but a game that wants more video memory than
+//! there is makes everyone wait 100 ms and more while Windows moves textures
+//! around. With the delay such waits don't reach the video, and nothing here
+//! ever blocks the recorder on the GPU.
 
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_WAS_STILL_DRAWING, DXGI_RESOURCE_PRIORITY_MAXIMUM};
 use windows::core::{BOOL, Interface};
 
 use super::d3d::D3D;
 use super::screenshot::BgraImage;
+
+/// How many ticks after `submit` a picture comes out: 100 ms at 1080p60.
+/// Every tick of it costs one frame of memory (3 MB at 1080p, 12 at 4K), so
+/// bigger videos get fewer.
+pub fn delay_ticks(out_w: u32, out_h: u32) -> u32 {
+    if out_w * out_h <= 1920 * 1200 { 6 } else { 3 }
+}
+
+/// What `read_pending` found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readback {
+    /// `out` holds the next picture.
+    Done,
+    /// No picture is due (nothing new was submitted back then).
+    Nothing,
+    /// A picture is due, but the GPU hasn't finished it yet.
+    Late,
+}
 
 pub struct Nv12Converter {
     d3d: D3D,
@@ -34,9 +57,12 @@ pub struct Nv12Converter {
     input_view: ID3D11VideoProcessorInputView,
     output_tex: ID3D11Texture2D,
     output_view: ID3D11VideoProcessorOutputView,
-    staging: [ID3D11Texture2D; 2],
-    next_slot: usize,
-    pending: Option<usize>,
+    staging: Vec<ID3D11Texture2D>,
+    free: Vec<usize>,
+    /// Submitted and not read yet, oldest first: the tick each is due, its slot.
+    pending: VecDeque<(i64, usize)>,
+    /// The newest tick seen (see `at`).
+    clock: i64,
     has_input: bool,
 }
 
@@ -117,10 +143,17 @@ impl Nv12Converter {
         let input_tex = texture(d3d, in_w, in_h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, rt | srv, 0)?;
         let output_tex = texture(d3d, out_w, out_h, DXGI_FORMAT_NV12, D3D11_USAGE_DEFAULT, rt, 0)?;
         let read = D3D11_CPU_ACCESS_READ.0 as u32;
-        let staging = [
-            texture(d3d, out_w, out_h, DXGI_FORMAT_NV12, D3D11_USAGE_STAGING, 0, read)?,
-            texture(d3d, out_w, out_h, DXGI_FORMAT_NV12, D3D11_USAGE_STAGING, 0, read)?,
-        ];
+        // Two to spare, for pictures that aren't finished when they're due.
+        let slots = delay_ticks(out_w, out_h) as usize + 2;
+        let staging = (0..slots)
+            .map(|_| texture(d3d, out_w, out_h, DXGI_FORMAT_NV12, D3D11_USAGE_STAGING, 0, read))
+            .collect::<Result<Vec<_>>>()?;
+        // When a game overfills the video memory, Windows moves textures out
+        // to main memory. Ours are few and used every tick: keep them in.
+        for t in [&input_tex, &output_tex] {
+            // SAFETY: plain setter on a valid texture.
+            unsafe { t.SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM.0) };
+        }
 
         let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
@@ -183,16 +216,25 @@ impl Nv12Converter {
             output_tex,
             output_view: output_view.context("null output view")?,
             staging,
-            next_slot: 0,
-            pending: None,
+            free: (0..slots).collect(),
+            pending: VecDeque::with_capacity(slots),
+            clock: 0,
             has_input: false,
         })
     }
 
+    /// Whether `submit` can take a picture (false: the GPU is far behind;
+    /// leave the picture with the capture, which keeps the newest).
+    pub fn has_room(&self) -> bool {
+        !self.free.is_empty()
+    }
+
     /// Queues: copy `src` (a captured frame, cropped to `w`x`h`) into our input
     /// texture, convert/scale it to NV12, and copy that into a staging slot.
-    /// Doesn't wait for the GPU.
-    pub fn submit(&mut self, src: &ID3D11Texture2D, w: u32, h: u32) -> Result<()> {
+    /// Doesn't wait for the GPU. It comes out `delay_ticks` after `tick`.
+    pub fn submit(&mut self, src: &ID3D11Texture2D, w: u32, h: u32, tick: u64) -> Result<()> {
+        let now = self.at(tick);
+        let Some(&slot) = self.free.last() else { return Ok(()) };
         let ctx = &self.d3d.context;
         let bx = D3D11_BOX {
             left: 0,
@@ -223,8 +265,6 @@ impl Nv12Converter {
         unsafe { ManuallyDrop::drop(&mut stream.pInputSurface) };
         result.context("VideoProcessorBlt failed")?;
 
-        let slot = self.next_slot;
-        self.next_slot ^= 1;
         // SAFETY: same size/format textures on the same device.
         unsafe {
             ctx.CopyResource(&self.staging[slot], &self.output_tex);
@@ -232,26 +272,68 @@ impl Nv12Converter {
             // them until the Map() next tick and we'd stall there.
             ctx.Flush();
         }
-        self.pending = Some(slot);
+        self.free.pop();
+        self.pending.push_back((now + delay_ticks(self.out_w, self.out_h) as i64, slot));
         Ok(())
     }
 
-    /// If a frame was submitted, copies it into `out` as tightly packed NV12
-    /// (`w*h` luma bytes, then `w*h/2` interleaved chroma bytes). Returns
-    /// whether `out` was written.
-    pub fn read_pending(&mut self, out: &mut [u8]) -> Result<bool> {
-        let Some(slot) = self.pending.take() else {
-            return Ok(false);
-        };
-        let (w, h) = (self.out_w as usize, self.out_h as usize);
-        if out.len() < w * h * 3 / 2 {
-            bail!("NV12 buffer too small");
-        }
-        let ctx = &self.d3d.context;
-        let tex = &self.staging[slot];
+    /// Maps a slot if the GPU is done with it.
+    fn try_map(&self, slot: usize) -> Result<Option<D3D11_MAPPED_SUBRESOURCE>> {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: staging texture with CPU read access.
-        unsafe { ctx.Map(tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
+        match unsafe {
+            self.d3d.context.Map(&self.staging[slot], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped))
+        } {
+            Ok(()) => Ok(Some(mapped)),
+            Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn unmap(&self, slot: usize) {
+        // SAFETY: mapped by `try_map`.
+        unsafe { self.d3d.context.Unmap(&self.staging[slot], 0) };
+    }
+
+    /// `tick` on the clock of `pending`. The recorder counts from 0 again when
+    /// it's done waiting for the first picture; what's on its way then stays
+    /// as many ticks away as it was.
+    fn at(&mut self, tick: u64) -> i64 {
+        let tick = tick as i64;
+        if tick < self.clock {
+            let back = self.clock + 1 - tick;
+            self.pending.iter_mut().for_each(|(due, _)| *due -= back);
+        }
+        self.clock = tick;
+        tick
+    }
+
+    /// Copies the picture due at `tick` into `out` as tightly packed NV12
+    /// (`w*h` luma bytes, then `w*h/2` interleaved chroma bytes). `out` is
+    /// only written for `Readback::Done`. Never waits for the GPU.
+    pub fn read_pending(&mut self, out: &mut [u8], tick: u64) -> Result<Readback> {
+        let now = self.at(tick);
+        let due = self.pending.iter().take_while(|(d, _)| *d <= now).count();
+        if due == 0 {
+            return Ok(Readback::Nothing);
+        }
+        // Usually one. After a delay several: the newest finished one is
+        // right for this tick, the ones before it are too late.
+        let mut found = None;
+        for i in (0..due).rev() {
+            let slot = self.pending[i].1;
+            if let Some(mapped) = self.try_map(slot)? {
+                self.free.extend(self.pending.drain(..=i).map(|(_, s)| s));
+                found = Some((slot, mapped));
+                break;
+            }
+        }
+        let Some((slot, mapped)) = found else { return Ok(Readback::Late) };
+        let (w, h) = (self.out_w as usize, self.out_h as usize);
+        if out.len() < w * h * 3 / 2 {
+            self.unmap(slot);
+            bail!("NV12 buffer too small");
+        }
         let pitch = mapped.RowPitch as usize;
         let base = mapped.pData as *const u8;
         // SAFETY: a mapped NV12 texture is `pitch * h` bytes of Y followed by
@@ -267,9 +349,9 @@ impl Nv12Converter {
                 let src = std::slice::from_raw_parts(uv_base.add(row * pitch), w);
                 uv_out[row * w..row * w + w].copy_from_slice(src);
             }
-            ctx.Unmap(tex, 0);
         }
-        Ok(true)
+        self.unmap(slot);
+        Ok(Readback::Done)
     }
 
     /// Full-resolution BGRA copy of the most recently submitted frame. Used for

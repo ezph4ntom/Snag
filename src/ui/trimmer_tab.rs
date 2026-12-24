@@ -1804,7 +1804,7 @@ fn pump(ctx: &egui::Context, l: &mut Loaded, mode: TrimMode) {
         return;
     }
     // Keep streaming if the decoder is just behind the wanted frame; else seek.
-    let streaming = l.decoder.is_some() && l.decoder_next <= want && want - l.decoder_next <= (fps * 1.5) as usize;
+    let streaming = l.decoder.as_ref().is_some_and(|d| !d.broke_off) && l.decoder_next <= want && want - l.decoder_next <= (fps * 1.5) as usize;
     if !streaming {
         // While scrubbing, don't restart ffmpeg on every mouse move: let a
         // fresh decoder deliver its first frame (or give it 120 ms) first.
@@ -1823,6 +1823,9 @@ fn pump(ctx: &egui::Context, l: &mut Loaded, mode: TrimMode) {
         }
     }
     if let Some(d) = l.decoder.as_mut() {
+        if l.playing.is_some() {
+            d.playing(&l.probe, l.pieces[l.sel].end);
+        }
         for _ in 0..8 {
             let Some(f) = d.try_next() else { break };
             l.decoder_next = f.index + 1;

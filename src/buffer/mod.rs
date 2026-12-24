@@ -7,7 +7,7 @@
 //!     v
 //!   pacer thread (exactly `fps` ticks/s, locked to the wall clock)
 //!     |  one NV12 frame per tick, never more, never fewer
-//!     v  bounded queue (3 frames)
+//!     v  bounded queue (QUEUE frames, normally empty)
 //!   writer thread -> ffmpeg stdin -> HLS muxer -> seg_000123.m4s files
 //! ```
 //!
@@ -72,12 +72,22 @@ pub struct RecorderConfig {
 pub struct Stats {
     /// Frames handed to the encoder.
     pub frames_encoded: AtomicU64,
-    /// Ticks missed because the pacer ran late (filled with a repeat).
+    /// Ticks filled with a repeat although the screen changed: the pacer ran
+    /// late, or the GPU hadn't finished the new picture.
     pub frames_dropped: AtomicU64,
     /// Ticks where the screen hadn't changed (legit repeats, not drops).
     pub frames_unchanged: AtomicU64,
     /// Drops per second of video, for what a clip saved now would contain.
     pub recent: Mutex<RecentDrops>,
+}
+
+impl Stats {
+    /// `n` ticks in a row, from `second` of the video on, repeat a picture.
+    fn dropped(&self, second: u64, n: u64) {
+        self.frames_dropped.fetch_add(n, Ordering::Relaxed);
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        recent.add(second, n.min(u32::MAX as u64) as u32);
+    }
 }
 
 /// Drops per second of video (seconds since the session started), so the
@@ -154,6 +164,9 @@ pub struct Session {
     /// The same instant as `start`, on the performance-counter clock in
     /// 100 ns units (what audio packet timestamps use).
     start_qpc: OnceLock<u64>,
+    /// How far the stream runs behind the screen, in seconds (see
+    /// `FrameSource::latency_ticks`).
+    latency: OnceLock<f64>,
     running: AtomicBool,
     error: Mutex<Option<String>>,
 }
@@ -162,6 +175,14 @@ impl Session {
     /// Wall-clock instant of frame 0, once recording has actually begun.
     pub fn start_instant(&self) -> Option<Instant> {
         self.start.get().copied()
+    }
+
+    /// Where in the stream (seconds) what was on screen at `at` is. The pacer
+    /// locks frames to the wall clock (frame n is written at n / fps), so
+    /// that's the time since the start plus the capture's fixed delay.
+    pub fn stream_time(&self, at: Instant) -> Option<f64> {
+        let start = self.start_instant()?;
+        Some(at.saturating_duration_since(start).as_secs_f64() + self.latency.get().copied().unwrap_or(0.0))
     }
 
     pub fn is_running(&self) -> bool {
@@ -242,6 +263,7 @@ impl Recorder {
             app_tracks: Default::default(),
             start: OnceLock::new(),
             start_qpc: OnceLock::new(),
+            latency: OnceLock::new(),
             running: AtomicBool::new(true),
             error: Mutex::new(None),
         });
@@ -329,21 +351,71 @@ impl FramePool {
             return self.free.swap_remove(i);
         }
         self.allocated += 1;
-        if self.allocated == 12 {
-            log::warn!("frame pool grew to 12 buffers: the encoder is falling behind");
+        if self.allocated == QUEUE {
+            log::warn!("frame pool grew to {QUEUE} buffers: the encoder was held up");
         }
         Arc::new(Nv12Frame::new(self.w, self.h))
     }
 }
 
-fn set_thread_priority(highest: bool) {
-    use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
-    };
-    let p = if highest { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL };
+/// For the threads that must run on time (pacer, writer, sound). They do
+/// very little work, so going first costs the game nothing, while a game that
+/// keeps every core busy at raised priority would leave them waiting
+/// (measured: tests/gpu_load.rs). Not Windows' multimedia scheduler (MMCSS):
+/// that service is switched off on some gaming setups.
+fn run_on_time() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
     // SAFETY: pseudo-handle of the current thread.
     unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), p);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
+}
+
+/// Frames that can wait for the encoder. A frame waiting is ~3 MB at 1080p,
+/// used only while the encoder is held up (pauses of ~100 ms happen when the
+/// PC is busy, longer ones are rare).
+const QUEUE: usize = 12;
+
+/// How often drops and what caused them are written to the log.
+const REPORT_EVERY: Duration = Duration::from_secs(60);
+
+/// What went wrong since the last report, one line a minute instead of one
+/// per event. The three waits tell a busy CPU (woke up late), a busy
+/// graphics card (pictures not finished) and a slow encoder apart.
+struct Report {
+    since: Instant,
+    /// Ticks that passed while the pacer wasn't running.
+    missed: u64,
+    /// Ticks whose picture the GPU hadn't finished.
+    late: u64,
+    /// Longest waits.
+    woke_late: Duration,
+    picture: Duration,
+    queue: Duration,
+}
+
+impl Report {
+    fn new() -> Report {
+        Report { since: Instant::now(), missed: 0, late: 0, woke_late: Duration::ZERO, picture: Duration::ZERO, queue: Duration::ZERO }
+    }
+
+    /// Logs the drops so far, if any, and starts over.
+    fn write(&mut self, stats: &Stats) {
+        let dropped = self.missed + self.late;
+        if dropped > 0 {
+            log::warn!(
+                "DROPPED {dropped} frame(s) in the last {} s ({} ticks missed, {} pictures not finished by the graphics card; \
+                 filled with repeats to keep timing). Longest waits: CPU {} ms, picture {} ms, encoder {} ms. Total dropped: {}",
+                self.since.elapsed().as_secs(),
+                self.missed,
+                self.late,
+                self.woke_late.as_millis(),
+                self.picture.as_millis(),
+                self.queue.as_millis(),
+                stats.frames_dropped.load(Ordering::Relaxed)
+            );
+        }
+        *self = Report::new();
     }
 }
 
@@ -378,8 +450,7 @@ fn pacer_main(
     unsafe {
         let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
     }
-    // The pacer does very little work but must do it on time.
-    set_thread_priority(true);
+    run_on_time();
 
     let mut source = make_source()?;
     let (w, h) = source.size();
@@ -393,10 +464,12 @@ fn pacer_main(
     // Warm-up: don't start the encoder until there's a real frame, so a clip
     // can never begin with a black or uninitialized frame.
     let warm_start = Instant::now();
+    let mut warm_tick = 0;
     let mut last: Arc<Nv12Frame> = loop {
         let mut buf = pool.take();
         let frame = Arc::get_mut(&mut buf).expect("pool buffer is unique");
-        if source.produce(0, frame)? == Produced::New {
+        warm_tick += 1;
+        if source.produce(warm_tick, frame)? == Produced::New {
             pool.free.push(buf.clone());
             break buf;
         }
@@ -453,35 +526,46 @@ fn pacer_main(
 
     // Writer thread: the only place that can block on the encoder, so a slow
     // encoder shows up as queue backpressure rather than pacer jitter.
-    let (frame_tx, frame_rx): (SyncSender<Arc<Nv12Frame>>, _) = mpsc::sync_channel(3);
+    // Each message: a frame and how many ticks show it.
+    let (frame_tx, frame_rx): (SyncSender<(Arc<Nv12Frame>, u64)>, _) = mpsc::sync_channel(QUEUE);
     let ws = session.clone();
     let writer = std::thread::Builder::new().name("encoder-writer".into()).spawn(move || {
-        set_thread_priority(false);
+        run_on_time();
         let mut encoder = encoder;
-        let t_start = Instant::now();
-        for (n, frame) in frame_rx.into_iter().enumerate() {
-            let t = Instant::now();
-            if let Err(e) = encoder.encode(&frame) {
-                ws.fail(format!("{e:#}"));
-                return;
+        // Writes that block mean the encoder isn't keeping up; worth knowing
+        // when diagnosing drops. One line a minute at most.
+        let (mut blocked, mut longest, mut since) = (0u32, Duration::ZERO, Instant::now());
+        let report = |blocked: u32, longest: Duration| {
+            if blocked > 0 {
+                log::warn!("encoder blocked {blocked} time(s) for more than 20 ms, up to {} ms", longest.as_millis());
             }
-            // A write that blocks means the encoder isn't keeping up; worth
-            // knowing when diagnosing drops.
-            let took = t.elapsed();
-            if took > Duration::from_millis(20) {
-                log::warn!(
-                    "encoder blocked {} ms on frame {n} ({} ms after start)",
-                    took.as_millis(),
-                    t.duration_since(t_start).as_millis()
-                );
+        };
+        for (frame, times) in frame_rx {
+            for _ in 0..times {
+                let t = Instant::now();
+                if let Err(e) = encoder.encode(&frame) {
+                    ws.fail(format!("{e:#}"));
+                    return;
+                }
+                let took = t.elapsed();
+                if took > Duration::from_millis(20) {
+                    blocked += 1;
+                    longest = longest.max(took);
+                }
+                ws.stats.frames_encoded.fetch_add(1, Ordering::Relaxed);
             }
-            ws.stats.frames_encoded.fetch_add(1, Ordering::Relaxed);
+            if since.elapsed() >= REPORT_EVERY {
+                report(blocked, longest);
+                (blocked, longest, since) = (0, Duration::ZERO, Instant::now());
+            }
         }
+        report(blocked, longest);
         if let Err(e) = encoder.finish() {
             log::warn!("encoder finish: {e:#}");
         }
     })?;
 
+    let _ = session.latency.set(source.latency_ticks() as f64 / cfg.fps as f64);
     let start = Instant::now();
     let _ = session.start_qpc.set(qpc_now_100ns());
     let _ = session.start.set(start);
@@ -493,8 +577,7 @@ fn pacer_main(
     // window isn't woken for the same picture).
     let mut frame_no: u64 = 0;
     let mut previewed: Option<u64> = None;
-    let mut drops_this_window: u64 = 0;
-    let mut window_start = Instant::now();
+    let mut report = Report::new();
     let result: Result<()> = 'run: loop {
         // Commands are handled between ticks (they're rare and quick).
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -520,6 +603,7 @@ fn pacer_main(
         let now = Instant::now();
         if deadline > now {
             std::thread::sleep(deadline - now);
+            report.woke_late = report.woke_late.max(deadline.elapsed());
         }
 
         // Late by one or more whole frames? Fill those ticks with the last
@@ -527,24 +611,21 @@ fn pacer_main(
         let due = (start.elapsed().as_secs_f64() * cfg.fps as f64).floor() as u64;
         if due > tick {
             let missed = due - tick;
-            for _ in 0..missed {
-                if frame_tx.send(last.clone()).is_err() {
-                    break 'run Ok(()); // writer died; its error is already recorded
-                }
+            if frame_tx.send((last.clone(), missed)).is_err() {
+                break 'run Ok(()); // writer died; its error is already recorded
             }
-            session.stats.frames_dropped.fetch_add(missed, Ordering::Relaxed);
-            let mut recent = session.stats.recent.lock().unwrap_or_else(|e| e.into_inner());
-            recent.add(tick / cfg.fps as u64, missed.min(u32::MAX as u64) as u32);
-            drop(recent);
-            drops_this_window += missed;
+            session.stats.dropped(tick / cfg.fps as u64, missed);
+            report.missed += missed;
             tick = due;
         }
 
         let mut buf = pool.take();
+        let asked = Instant::now();
         let produced = match source.produce(tick, Arc::get_mut(&mut buf).expect("pool buffer is unique")) {
             Ok(p) => p,
             Err(e) => break 'run Err(e),
         };
+        report.picture = report.picture.max(asked.elapsed());
         session.waiting.store(source.waiting(), Ordering::Relaxed);
         if tick.is_multiple_of(cfg.fps as u64) {
             // The captured app's window may have moved to another monitor.
@@ -560,6 +641,11 @@ fn pacer_main(
                 pool.free.push(buf);
                 session.stats.frames_unchanged.fetch_add(1, Ordering::Relaxed);
             }
+            Produced::Late => {
+                pool.free.push(buf);
+                session.stats.dropped(tick / cfg.fps as u64, 1);
+                report.late += 1;
+            }
         }
         // Live preview for the window (30 or 60 a second, see
         // `preview::RATE`; only while it's shown, and only frames it doesn't
@@ -569,23 +655,18 @@ fn pacer_main(
         } else if tick.is_multiple_of(crate::capture::preview::every(cfg.fps)) && previewed != Some(frame_no) && crate::capture::preview::offer(&last) {
             previewed = Some(frame_no);
         }
-        if frame_tx.send(last.clone()).is_err() {
+        let sending = Instant::now();
+        if frame_tx.send((last.clone(), 1)).is_err() {
             break 'run Ok(());
         }
+        report.queue = report.queue.max(sending.elapsed());
         tick += 1;
 
-        // Drops are aggregated per second so a stall logs one line, not 60.
-        if window_start.elapsed() >= Duration::from_secs(1) {
-            if drops_this_window > 0 {
-                let total = session.stats.frames_dropped.load(Ordering::Relaxed);
-                log::warn!(
-                    "DROPPED {drops_this_window} frame(s) in the last second (pacer ran late; filled with repeats to keep timing). Total dropped: {total}"
-                );
-            }
-            drops_this_window = 0;
-            window_start = Instant::now();
+        if report.since.elapsed() >= REPORT_EVERY {
+            report.write(&session.stats);
         }
     };
+    report.write(&session.stats);
 
     // Close the audio pipe and the frame queue; ffmpeg finalizes once both
     // inputs have ended.
@@ -639,7 +720,7 @@ fn audio_main(
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
     }
-    set_thread_priority(false);
+    run_on_time();
     let preroll = match sink.open() {
         Ok(frames) => frames as i64,
         Err(e) => {

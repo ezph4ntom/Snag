@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::HWND;
 
-use crate::capture::convert::Nv12Converter;
+use crate::capture::convert::{Nv12Converter, Readback, delay_ticks};
 use crate::capture::d3d::D3D;
 use crate::capture::screenshot::{BgraImage, frame_texture};
 use crate::capture::wgc::WgcCapture;
@@ -22,6 +22,9 @@ pub enum Produced {
     /// previous frame (that's what constant frame rate means for a static
     /// screen; it's not a drop).
     Unchanged,
+    /// There is a new picture, but the GPU hasn't finished it: this tick
+    /// repeats the previous one (a drop).
+    Late,
 }
 
 /// What to capture.
@@ -44,7 +47,8 @@ pub struct WindowTarget {
 pub trait FrameSource: Send {
     /// Output (encoder) size; fixed for the life of the source.
     fn size(&self) -> (u32, u32);
-    /// Called exactly once per pacer tick.
+    /// Called once per pacer tick, with rising ticks. They start at 0 again
+    /// after the first picture (see the warm-up in `pacer_main`).
     fn produce(&mut self, tick: u64, out: &mut Nv12Frame) -> Result<Produced>;
     /// Moves capture to another monitor without interrupting the stream
     /// (follow focus; ignored while capturing one app).
@@ -231,13 +235,13 @@ impl FrameSource for WgcSource {
         (self.out_w, self.out_h)
     }
 
-    fn produce(&mut self, _tick: u64, out: &mut Nv12Frame) -> Result<Produced> {
-        // 1. Collect the frame we queued on the GPU last tick (already done).
-        let filled = match self.converter.as_mut() {
-            Some(c) => c.read_pending(&mut out.data)?,
-            None => false,
+    fn produce(&mut self, tick: u64, out: &mut Nv12Frame) -> Result<Produced> {
+        // 1. Collect the frame that's due from the GPU.
+        let read = match self.converter.as_mut() {
+            Some(c) => c.read_pending(&mut out.data, tick)?,
+            None => Readback::Nothing,
         };
-        if filled {
+        if read == Readback::Done {
             self.black = false;
         }
 
@@ -272,15 +276,17 @@ impl FrameSource for WgcSource {
             self.switch_monitor(primary.handle)?;
         }
 
-        // 3. Queue the newest captured frame (if the screen changed).
-        if let Some(frame) = self.capture.as_ref().and_then(|c| c.take_latest()) {
+        // 3. Queue the newest captured frame (if the screen changed). With no
+        // room it stays with the capture, so the newest is never lost.
+        let room = self.converter.as_ref().is_none_or(|c| c.has_room());
+        if let Some(frame) = self.capture.as_ref().filter(|_| room).and_then(|c| c.take_latest()) {
             let (tex, w, h) = frame_texture(&frame)?;
             let rebuild = self.converter.as_ref().is_none_or(|c| c.in_w != w || c.in_h != h);
             if rebuild {
                 self.converter = Some(Nv12Converter::new(&self.d3d, w, h, self.out_w, self.out_h)?);
             }
             if let Some(c) = self.converter.as_mut() {
-                c.submit(&tex, w, h)?;
+                c.submit(&tex, w, h, tick)?;
             }
             let _ = frame.Close();
             self.got_frame = true;
@@ -289,7 +295,11 @@ impl FrameSource for WgcSource {
                 log::info!("capture switch: first new frame after {} ms", t.elapsed().as_millis());
             }
         }
-        Ok(if filled { Produced::New } else { Produced::Unchanged })
+        Ok(match read {
+            Readback::Done => Produced::New,
+            Readback::Nothing => Produced::Unchanged,
+            Readback::Late => Produced::Late,
+        })
     }
 
     fn switch_monitor(&mut self, monitor: isize) -> Result<()> {
@@ -349,7 +359,7 @@ impl FrameSource for WgcSource {
     }
 
     fn latency_ticks(&self) -> u32 {
-        1 // GPU readback is pipelined by one frame (see capture/convert.rs)
+        delay_ticks(self.out_w, self.out_h)
     }
 
     fn screenshot(&mut self) -> Result<BgraImage> {

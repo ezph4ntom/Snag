@@ -54,7 +54,7 @@ impl Recording {
     /// Starts recording `session` from now. The growing file lives in
     /// `paths::recordings_dir()` until it is saved.
     pub fn start(session: Arc<Session>) -> Result<Recording> {
-        let stream_start = session.start_instant().context("the replay buffer hasn't started yet")?;
+        let now = session.stream_time(Instant::now()).context("the replay buffer hasn't started yet")?;
         let dir = crate::paths::recordings_dir();
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let temp = crate::win::unique_path(&dir, &format!("Recording_{}", crate::win::file_timestamp()), "mp4");
@@ -64,9 +64,9 @@ impl Recording {
             seconds_millis: AtomicU64::new(0),
         });
         let (sh, path, s) = (shared.clone(), temp.clone(), session.clone());
-        // The segment being written right now is the first one recorded.
+        // The segment with what's on screen right now is the first one recorded.
         let seg_len = session.segment_seconds.max(1) as f64;
-        let first = (stream_start.elapsed().as_secs_f64() / seg_len).floor() as u64;
+        let first = (now / seg_len).floor() as u64;
         let thread = std::thread::Builder::new()
             .name("recording".into())
             .spawn(move || append_main(&s, &path, first, &sh))?;
@@ -161,7 +161,7 @@ fn append_main(session: &Session, path: &Path, first: u64, shared: &Shared) -> R
     loop {
         if last_needed.is_none() && shared.stop.load(Ordering::Relaxed) {
             // Include the segment being written at the moment of the stop.
-            let now = session.start_instant().map(|s| s.elapsed().as_secs_f64()).unwrap_or(0.0);
+            let now = session.stream_time(Instant::now()).unwrap_or(0.0);
             last_needed = Some((now / seg_len).floor() as u64);
         }
         let pl = playlist::read(&session.dir)?;

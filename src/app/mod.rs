@@ -16,6 +16,7 @@ pub mod controller;
 pub mod ipc;
 mod keyhook;
 pub mod tray;
+pub mod tray_menu;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -24,7 +25,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
@@ -51,7 +52,9 @@ pub enum MainRequest {
     CancelHotkeyCapture,
     /// Install/remove the keyboard hook to match what's needed now.
     UpdateKeyHook,
-    UpdateTray { recording: bool, tooltip: String, clip_key: String, shot_key: String, record_label: String },
+    UpdateTray { recording: bool, tooltip: String, menu: tray_menu::MenuState },
+    /// The tray icon (at this place on the screen) was right-clicked.
+    OpenTrayMenu(RECT),
     Quit,
 }
 
@@ -60,7 +63,7 @@ static MAIN_QUEUE: Mutex<VecDeque<MainRequest>> = Mutex::new(VecDeque::new());
 static EVENTS: OnceLock<Sender<Event>> = OnceLock::new();
 
 thread_local! {
-    // muda/tray-icon objects aren't Send, so they live in the main thread.
+    // tray-icon objects aren't Send, so they live in the main thread.
     static TRAY: RefCell<Option<tray::Tray>> = const { RefCell::new(None) };
 }
 
@@ -177,11 +180,15 @@ fn handle_request(hwnd: HWND, req: MainRequest) {
                 log::error!("{e}");
             }
         }
-        MainRequest::UpdateTray { recording, tooltip, clip_key, shot_key, record_label } => TRAY.with(|t| {
-            if let Some(t) = t.borrow().as_ref() {
-                t.update(recording, &tooltip, &clip_key, &shot_key, &record_label);
-            }
-        }),
+        MainRequest::UpdateTray { recording, tooltip, menu } => {
+            TRAY.with(|t| {
+                if let Some(t) = t.borrow().as_ref() {
+                    t.update(recording, &tooltip);
+                }
+            });
+            tray_menu::set_state(menu);
+        }
+        MainRequest::OpenTrayMenu(icon) => tray_menu::open(icon),
         // SAFETY: called on the thread that runs the message loop.
         MainRequest::Quit => unsafe { PostQuitMessage(0) },
     }
@@ -357,6 +364,7 @@ pub fn run_core(replace: bool, background: bool) -> Result<()> {
         }
     }
     keyhook::uninstall();
+    tray_menu::close();
     TRAY.with(|t| t.borrow_mut().take());
     let _ = ctl.join();
     log::info!("bye");

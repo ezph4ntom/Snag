@@ -129,29 +129,40 @@ impl ClipProbe {
     }
 }
 
-/// Reads frame timestamps, keyframe flags, size and frame rate.
-pub fn probe(path: &Path) -> Result<ClipProbe> {
-    // The frames' times from the file's index when it's a plain MP4 (about
-    // 1 MB read for 10 minutes); otherwise ffprobe lists every packet, which
-    // reads the whole file.
-    let indexed = mp4index::video_packets(path);
-    let stream = "stream=width,height,r_frame_rate,avg_frame_rate,codec_name,pix_fmt,profile,level";
-    let entries = match indexed {
-        Some(_) => format!("{stream}:format=start_time:format_tags=title"),
-        None => format!("{stream}:packet=pts_time,flags:format=start_time:format_tags=title"),
-    };
+/// What ffprobe says about `path`, asked with `args`.
+fn ffprobe(path: &Path, args: &[&str]) -> Result<serde_json::Value> {
     let out = crate::win::hidden_command(crate::paths::ffprobe_exe())
-        .args(["-v", "error", "-select_streams", "v:0"])
-        .args(["-show_entries", &entries])
-        .args(["-of", "json"])
+        .args(["-v", "error", "-of", "json"])
+        .args(args)
         .arg(path)
         .output()
         .with_context(|| format!("could not run {}", crate::paths::ffprobe_exe().display()))?;
     if !out.status.success() {
         bail!("not a readable video: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).context("ffprobe output")?;
-    let stream = json["streams"].get(0).context("no video stream")?;
+    serde_json::from_slice(&out.stdout).context("ffprobe output")
+}
+
+/// Reads frame timestamps, keyframe flags, size and frame rate.
+pub fn probe(path: &Path) -> Result<ClipProbe> {
+    // The frames' times from the file's index when it's a plain MP4 (about
+    // 1 MB read for 10 minutes); otherwise ffprobe lists every packet, which
+    // reads the whole file.
+    let indexed = mp4index::video_packets(path);
+    // One ffprobe run tells everything about the streams. Only the packets
+    // (no index) need a run of their own, limited to the video's.
+    let json = ffprobe(
+        path,
+        &[
+            "-show_entries",
+            "stream=codec_type,width,height,r_frame_rate,avg_frame_rate,codec_name,pix_fmt,profile,level,sample_rate,channels\
+             :stream_tags=handler_name,title:format=start_time:format_tags=title",
+        ],
+    )?;
+    let of_type = |kind: &str| -> Vec<&serde_json::Value> {
+        json["streams"].as_array().into_iter().flatten().filter(|s| s["codec_type"] == kind).collect()
+    };
+    let stream = *of_type("video").first().context("no video stream")?;
     let rate = |key: &str| -> f64 {
         let s = stream[key].as_str().unwrap_or("0/1");
         let mut it = s.split('/');
@@ -166,19 +177,18 @@ pub fn probe(path: &Path) -> Result<ClipProbe> {
 
     // Packets come in decode order; sort by time to get display order
     // (identical for our clips, which have no B-frames).
-    let mut packets: Vec<(f64, bool)> = indexed.unwrap_or_else(|| {
-        json["packets"]
+    let mut packets: Vec<(f64, bool)> = match indexed {
+        Some(p) => p,
+        None => ffprobe(path, &["-select_streams", "v:0", "-show_entries", "packet=pts_time,flags"])?["packets"]
             .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|p| {
-                        let t: f64 = p["pts_time"].as_str()?.parse().ok()?;
-                        Some((t, p["flags"].as_str().unwrap_or("").contains('K')))
-                    })
-                    .collect()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let t: f64 = p["pts_time"].as_str()?.parse().ok()?;
+                Some((t, p["flags"].as_str().unwrap_or("").contains('K')))
             })
-            .unwrap_or_default()
-    });
+            .collect(),
+    };
     if packets.is_empty() {
         bail!("the file has no video frames");
     }
@@ -190,15 +200,7 @@ pub fn probe(path: &Path) -> Result<ClipProbe> {
     if keyframes.first() != Some(&0) {
         keyframes.insert(0, 0);
     }
-    let audio: serde_json::Value = crate::win::hidden_command(crate::paths::ffprobe_exe())
-        .args(["-v", "error", "-select_streams", "a", "-of", "json"])
-        .args(["-show_entries", "stream=codec_name,sample_rate,channels:stream_tags=handler_name,title"])
-        .arg(path)
-        .output()
-        .ok()
-        .and_then(|o| serde_json::from_slice(&o.stdout).ok())
-        .unwrap_or_default();
-    let audio = audio["streams"].as_array().cloned().unwrap_or_default();
+    let audio = of_type("audio");
     let audio_formats: Vec<String> = audio
         .iter()
         .map(|s| {
