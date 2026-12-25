@@ -202,7 +202,7 @@ fn fast_and_precise_trims_are_frame_exact() {
         assert_eq!(title(&out), "Test Game", "{mode:?}: the trimmed copy keeps the game tag");
     }
 
-    // Overwrite mode replaces the original in place.
+    // Overwrite mode replaces the original in place (it goes to the Recycle Bin).
     let job = TrimJob {
         start: 120,
         end: 179,
@@ -214,6 +214,7 @@ fn fast_and_precise_trims_are_frame_exact() {
     };
     let out = trim(&p, &job, &|_| {}, &AtomicBool::new(false)).unwrap();
     assert_eq!(out, clip);
+    assert_eq!(take_out_of_recycle_bin(&clip), 1, "the original is in the Recycle Bin");
     assert_eq!(mtime(&clip), original_mtime, "overwriting keeps the clip's date");
     let r = verify_clip(&clip, true, None).unwrap();
     assert!(r.is_ok() && r.frames == 60 && r.first_code == Some(first + 120), "{}", r.summary());
@@ -640,4 +641,26 @@ fn the_graphics_card_takes_over_frame_for_frame() {
         }
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// How many files deleted from `path` are in the Recycle Bin; takes them out
+/// for good (only those: `path` is this test's own).
+fn take_out_of_recycle_bin(path: &std::path::Path) -> usize {
+    use std::os::windows::ffi::OsStrExt;
+    // Next to each "$R..." file, "$I..." holds where it was, in UTF-16.
+    let name: Vec<u8> = path.as_os_str().encode_wide().flat_map(|c| c.to_le_bytes()).collect();
+    let drive = path.components().next().unwrap().as_os_str().to_string_lossy().into_owned();
+    let mut found = 0;
+    for user in std::fs::read_dir(format!(r"{drive}\$Recycle.Bin")).unwrap().flatten() {
+        for f in std::fs::read_dir(user.path()).into_iter().flatten().flatten() {
+            let file = f.file_name().to_string_lossy().into_owned();
+            let Some(rest) = file.strip_prefix("$I") else { continue };
+            if std::fs::read(f.path()).is_ok_and(|b| b.windows(name.len()).any(|w| w == name)) {
+                let _ = std::fs::remove_file(user.path().join(format!("$R{rest}")));
+                let _ = std::fs::remove_file(f.path());
+                found += 1;
+            }
+        }
+    }
+    found
 }

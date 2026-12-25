@@ -26,6 +26,18 @@ pub struct Notes {
 /// Newest first. The top entry must be the current version (tested).
 pub const HISTORY: &[Notes] = &[
     Notes {
+        version: "0.9.3",
+        new: &[
+            "Overwrite in the clip editor puts the original in the Recycle Bin.",
+            "Unsaved edits are kept when you open another clip, until you close Snag's window.",
+        ],
+        fixed: &[
+            "A double-click on Overwrite no longer confirms itself.",
+            "Saving over a clip could replace the edit of another clip opened meanwhile.",
+            "A double-click on a button in the title bar could maximize the window.",
+        ],
+    },
+    Notes {
         version: "0.9.2",
         new: &[
             "A new menu when you right-click the tray icon, in your theme's colors: replay buffer, record, clips folder and settings.",

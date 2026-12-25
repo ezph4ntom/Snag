@@ -118,7 +118,7 @@ pub fn deletable(path: &Path, folders: &[&Path]) -> Result<PathBuf, String> {
 
 /// `\\?\C:\x` -> `C:\x` and `\\?\UNC\server\share` -> `\\server\share`:
 /// canonicalize's long-path form, which the Recycle Bin call refuses.
-fn plain_path(p: PathBuf) -> PathBuf {
+pub(crate) fn plain_path(p: PathBuf) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{rest}"))

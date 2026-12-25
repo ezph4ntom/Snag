@@ -394,11 +394,12 @@ fn one_track(pieces: &[Piece], mix: &Mix) -> bool {
     pieces.iter().any(|p| mix.changes(&p.probe)) || separate && differ
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Output {
     /// `<name>_trim.mp4` next to the original (or `_trim_2`...).
     NewFile,
-    /// Replace the original file (written to a temp file first).
+    /// Replace the original file (written to a temp file first), which goes
+    /// to the Recycle Bin.
     Overwrite,
 }
 
@@ -437,15 +438,48 @@ pub fn trim(probe: &ClipProbe, job: &TrimJob, progress: &dyn Fn(f32), cancel: &A
         Output::NewFile => crate::win::unique_path(dir, &format!("{stem}_trim"), "mp4"),
         Output::Overwrite => src.clone(),
     };
-    let part = PartFiles(vec![dir.join(format!(".{stem}.trim.part.mp4"))]);
+    let mut part = PartFiles(vec![dir.join(format!(".{stem}.trim.part.mp4"))]);
     log::info!("trim {:?}: {}..={} of {} -> {}", job.mode, job.start, job.end, src.display(), final_path.display());
     let how = How { mode: job.mode, encoder: job.encoder, hevc_ok: job.hevc_ok, sound: Sound::of(probe, &job.mix, false), fit: None };
     cut(probe, job.start, job.end, &how, &part.0[0], progress, cancel)?;
     // The trimmed clip keeps the original's dates, so it stays in its place
     // in date-sorted lists instead of jumping to "newest".
-    finish(&part.0[0], &final_path, ClipTimes::of(src))?;
+    let times = ClipTimes::of(src);
+    if job.output == Output::Overwrite {
+        recycle_original(src)?;
+        if let Err(e) = finish(&part.0[0], &final_path, times.clone()) {
+            // The original is already gone from here: never lose the new one.
+            let spare = crate::win::unique_path(dir, &format!("{stem}_trim"), "mp4");
+            return match finish(&part.0[0], &spare, times) {
+                Ok(()) => Err(e.context(format!("the original is in the Recycle Bin and the new version is {}", spare.display()))),
+                Err(_) => {
+                    let kept = part.0.remove(0);
+                    Err(e.context(format!("the original is in the Recycle Bin and the new version is {}", kept.display())))
+                }
+            };
+        }
+    } else {
+        finish(&part.0[0], &final_path, times)?;
+    }
     progress(1.0);
     Ok(final_path)
+}
+
+/// Moves the clip that's about to be replaced to the Recycle Bin. On any
+/// failure it's still where it was. Explorer or a video player can briefly
+/// hold it open, so this waits for a couple of seconds.
+fn recycle_original(src: &Path) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    let mut tries = 0;
+    while let Err(e) = std::fs::OpenOptions::new().access_mode(DELETE).share_mode(7).open(src) {
+        tries += 1;
+        if tries >= 20 {
+            return Err(e).with_context(|| format!("could not replace {} (is it open in another program?)", src.display()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    crate::win::recycle(&crate::library::plain_path(src.to_path_buf())).context("could not move the original to the Recycle Bin")
 }
 
 /// How `cut` writes a piece.
@@ -876,6 +910,7 @@ fn join(job: &EditJob, total: usize, progress: &dyn Fn(usize, usize, f32), cance
 }
 
 /// A file's created / modified / accessed times.
+#[derive(Clone)]
 pub struct ClipTimes {
     created: std::time::SystemTime,
     modified: std::time::SystemTime,
@@ -1085,5 +1120,19 @@ mod tests {
         assert_eq!(p.frame_at(1.009), 60);
         assert_eq!(p.frame_at(99.0), 179);
         assert!((p.duration() - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_original_in_use_is_left_alone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = std::env::temp_dir().join(format!("snag-in-use-{}.mp4", std::process::id()));
+        std::fs::write(&f, "the original").unwrap();
+        // Like a video player: others may read it, not delete it.
+        let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(&f).unwrap();
+        let e = recycle_original(&f).unwrap_err();
+        assert!(format!("{e:#}").contains("open in another program"), "{e:#}");
+        drop(open);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "the original");
+        let _ = std::fs::remove_file(&f);
     }
 }

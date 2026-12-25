@@ -99,8 +99,12 @@ enum Drag {
 }
 
 struct Loaded {
+    /// The clip this edit was opened from: opening it again comes back here.
+    opened: PathBuf,
     /// The edit, in order. Never empty.
     pieces: Vec<Piece>,
+    /// The pieces and volumes when it was opened or last saved.
+    saved: (Vec<Piece>, Mix),
     /// The selected piece: its clip is on the timeline and in the preview.
     sel: usize,
     /// The selected piece's clip.
@@ -152,7 +156,9 @@ struct Loaded {
 impl Loaded {
     fn new(probe: Arc<ClipProbe>) -> Loaded {
         Loaded {
+            opened: probe.path.clone(),
             pieces: vec![Piece::whole(probe.clone())],
+            saved: (vec![Piece::whole(probe.clone())], Mix::default()),
             sel: 0,
             size: preview_size(probe.width, probe.height),
             area_px: (0.0, 0.0),
@@ -178,6 +184,28 @@ impl Loaded {
             redo: Vec::new(),
             last_activity: Instant::now(),
         }
+    }
+
+    /// Changed since it was opened or last saved.
+    fn unsaved(&self) -> bool {
+        !same_pieces(&self.pieces, &self.saved.0) || self.mix != self.saved.1
+    }
+
+    /// Stops everything and lets go of the files and pictures (all of it is
+    /// read again when the edit comes back).
+    fn put_to_sleep(&mut self) {
+        self.playing = None;
+        self.scrub_resume = None;
+        self.drag = None;
+        if let Some(before) = self.drag_before.take() {
+            self.record(before);
+        }
+        self.release(None, false);
+        self.strips.clear();
+        self.waves.clear();
+        self.sound_check = None;
+        self.texture = None;
+        self.shown = None;
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -280,8 +308,11 @@ impl Loaded {
             map.push((a.clone(), new.clone()));
             *a = new;
         };
+        if self.opened == from {
+            self.opened = to.to_path_buf();
+        }
         swap(&mut self.probe);
-        for p in &mut self.pieces {
+        for p in self.pieces.iter_mut().chain(&mut self.saved.0) {
             swap(&mut p.probe);
         }
         let saved = self.undo.iter_mut().chain(self.redo.iter_mut()).chain(self.drag_before.iter_mut());
@@ -445,7 +476,29 @@ enum ExportMsg {
     Done(Result<Vec<PathBuf>, String>),
 }
 
+/// An unsaved edit of another clip, kept while this window is open.
+struct Aside {
+    edit: Loaded,
+    /// How big its clips were (in `paths` order): an edit of a file that
+    /// was replaced since doesn't fit it any more.
+    sizes: Vec<Option<u64>>,
+}
+
+/// Unsaved edits kept at most (the oldest goes first).
+const ASIDE_LIMIT: usize = 20;
+
+fn file_sizes(paths: &[PathBuf]) -> Vec<Option<u64>> {
+    paths.iter().map(|p| std::fs::metadata(p).ok().map(|m| m.len())).collect()
+}
+
+/// The buttons of "Overwrite original?" don't work for this long, so a
+/// double-click on Overwrite can't answer it.
+const CONFIRM_AFTER: Duration = Duration::from_millis(600);
+
 struct Export {
+    /// The edit being saved: the clip it was opened from, its pieces and
+    /// volumes.
+    state: (PathBuf, Vec<Piece>, Mix),
     /// The clips being read.
     sources: Vec<PathBuf>,
     rx: Receiver<ExportMsg>,
@@ -517,6 +570,8 @@ struct Renaming {
 
 pub struct TrimmerTab {
     loaded: Option<Loaded>,
+    /// Unsaved edits of other clips, the oldest first.
+    aside: Vec<Aside>,
     loading: Option<Probing>,
     /// A clip being added to the edit (probed on a worker thread).
     adding: Option<Probing>,
@@ -526,7 +581,8 @@ pub struct TrimmerTab {
     /// After saving (or a failure), in the top bar; a clip that couldn't
     /// be opened, in the middle.
     note: Option<Note>,
-    confirm_overwrite: bool,
+    /// "Overwrite original?" is asked, since when.
+    confirm_overwrite: Option<Instant>,
     /// Full screen is on (see `fullscreen_ui`).
     full: Option<Full>,
     /// Left for the library or another tab: paused, its files let go of,
@@ -606,13 +662,14 @@ impl TrimmerTab {
     pub fn new(settings: &Settings) -> Self {
         TrimmerTab {
             loaded: None,
+            aside: Vec::new(),
             loading: None,
             adding: None,
             picker: None,
             precise: settings.trimmer.precise_by_default,
             export: None,
             note: None,
-            confirm_overwrite: false,
+            confirm_overwrite: None,
             full: None,
             parked: false,
             renaming: None,
@@ -856,19 +913,73 @@ impl TrimmerTab {
         if self.precise { TrimMode::Precise } else { TrimMode::Fast }
     }
 
-    /// Starts loading a clip (ffprobe runs on a worker thread). Replaces the
-    /// edit that's open, except the one left a moment ago for this same
-    /// clip: that one comes back as it was.
-    pub fn load(&mut self, path: PathBuf) {
-        if self.parked && self.loaded.as_ref().is_some_and(|l| l.pieces[0].probe.path == path) && self.unpark() {
-            return;
+    /// Opens a clip (ffprobe runs on a worker thread), or the unsaved edit
+    /// of it from before, as it was. An unsaved edit of another clip that's
+    /// open now is set aside; then this returns that clip's name.
+    pub fn load(&mut self, path: PathBuf) -> Option<String> {
+        if self.loaded.as_ref().is_some_and(|l| l.opened == path) && self.unpark() {
+            return None;
         }
+        let kept = self.set_aside();
         self.parked = false;
+        self.adding = None;
+        self.picker = None;
         self.renaming = None;
-        self.confirm_overwrite = false;
+        self.confirm_overwrite = None;
         self.note = None;
-        self.loaded = None; // not shown while the new one opens
+        self.loading = None;
+        if let Some(i) = self.aside.iter().position(|a| a.edit.opened == path) {
+            let a = self.aside.remove(i);
+            if a.sizes.iter().all(|s| s.is_some()) && file_sizes(&a.edit.paths()) == a.sizes {
+                self.loaded = Some(a.edit);
+                return kept;
+            }
+            log::info!("the unsaved edit of {} is dropped: a clip in it changed or is gone", path.display());
+        }
         self.loading = Some(probe_in_background(path));
+        kept
+    }
+
+    /// Takes the open edit off the screen; it's kept if it has changes that
+    /// aren't saved (returns its clip's name).
+    fn set_aside(&mut self) -> Option<String> {
+        let mut edit = self.loaded.take()?;
+        edit.put_to_sleep();
+        if !edit.unsaved() {
+            return None;
+        }
+        let name = edit.opened.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let sizes = file_sizes(&edit.paths());
+        self.aside.push(Aside { edit, sizes });
+        if self.aside.len() > ASIDE_LIMIT {
+            self.aside.remove(0);
+        }
+        Some(name)
+    }
+
+    /// The clip at `from` was renamed to `to`: every edit follows it.
+    pub fn follow_rename(&mut self, from: &std::path::Path, to: &std::path::Path) {
+        for l in self.loaded.iter_mut().chain(self.aside.iter_mut().map(|a| &mut a.edit)) {
+            l.repath(from, to);
+        }
+    }
+
+    /// The edit in `state` was saved. `replaced`: over this clip, which the
+    /// edits that used it don't fit any more; if it's still the one that's
+    /// open, it's opened again.
+    fn saved(&mut self, state: (PathBuf, Vec<Piece>, Mix), replaced: Option<&PathBuf>) {
+        let (opened, pieces, mix) = state;
+        for l in self.loaded.iter_mut().chain(self.aside.iter_mut().map(|a| &mut a.edit)) {
+            if l.opened == opened {
+                l.saved = (pieces.clone(), mix.clone());
+            }
+        }
+        self.aside.retain(|a| a.edit.unsaved() && !replaced.is_some_and(|r| a.edit.paths().contains(r)));
+        if let Some(path) = replaced {
+            if self.loaded.as_ref().is_some_and(|l| l.opened == opened) {
+                self.loading = Some(probe_in_background(path.clone()));
+            }
+        }
     }
 
     /// Puts a clip after the pieces of the edit (the whole clip).
@@ -944,18 +1055,16 @@ impl TrimmerTab {
                 }
             }
             if let Some(r) = done {
-                let overwrite = ex.overwrite;
-                self.export = None;
+                let ex = self.export.take().expect("just used");
                 self.note = Some(match r {
                     Ok(paths) => {
                         let first = paths.first().cloned();
                         let text = match paths.as_slice() {
+                            [_] if ex.overwrite => "Saved. The original is in the Recycle Bin".to_string(),
                             [one] => format!("Saved as {}", one.file_name().unwrap_or_default().to_string_lossy()),
                             many => format!("Saved {} files", many.len()),
                         };
-                        if let (true, Some(path)) = (overwrite && self.loaded.is_some(), first.clone()) {
-                            self.loading = Some(probe_in_background(path));
-                        }
+                        self.saved(ex.state, first.as_ref().filter(|_| ex.overwrite));
                         Note::new(text, false, first)
                     }
                     Err(e) if e.ends_with("cancelled") => Note::new("Saving cancelled".into(), false, None),
@@ -995,7 +1104,7 @@ impl TrimmerTab {
         self.adding = None;
         self.picker = None;
         self.renaming = None;
-        self.confirm_overwrite = false;
+        self.confirm_overwrite = None;
     }
 
     /// Stops playback (the window left the editor for another tab).
@@ -1049,18 +1158,14 @@ impl TrimmerTab {
         self.note = None;
         self.parked = false;
         self.renaming = None;
-        self.confirm_overwrite = false;
+        self.confirm_overwrite = None;
     }
 
     /// A rename the editor asked for (`Event::Rename`) is done: everything
     /// follows the clip to its new name. Or it failed: say why.
     pub fn renamed(&mut self, from: &std::path::Path, result: Result<PathBuf, String>) {
         match result {
-            Ok(to) => {
-                if let Some(l) = self.loaded.as_mut() {
-                    l.repath(from, &to);
-                }
-            }
+            Ok(to) => self.follow_rename(from, &to),
             Err(e) => self.note = Some(Note::new(format!("Couldn't rename: {e}"), true, None)),
         }
     }
@@ -1108,16 +1213,22 @@ impl TrimmerTab {
             return None;
         }
         let l = self.loaded.as_ref()?;
-        if self.confirm_overwrite {
+        if let Some(asked) = self.confirm_overwrite {
+            let wait = CONFIRM_AFTER.saturating_sub(asked.elapsed());
+            let ready = wait.is_zero();
+            if !ready {
+                ui.ctx().request_repaint_after(wait);
+            }
             let name = l.probe.path.file_name().unwrap_or_default().to_string_lossy().to_string();
             let mut save = None;
-            let tip = format!("{name} is replaced by this version. This can't be undone.");
-            if button(ui, theme, "Overwrite", Look::Primary, None, true).on_hover_text(tip).clicked() {
-                self.confirm_overwrite = false;
-                save = Some(Save::Overwrite);
+            let tip = format!("{name} is replaced by this version. The original goes to the Recycle Bin.");
+            // Cancel is where Overwrite was: clicking there again is safe.
+            if button(ui, theme, "Cancel", Look::Plain, None, ready).on_hover_text("Esc").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.confirm_overwrite = None;
             }
-            if button(ui, theme, "Cancel", Look::Plain, None, true).on_hover_text("Esc").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                self.confirm_overwrite = false;
+            if button(ui, theme, "Overwrite", Look::Primary, None, ready).on_hover_text(tip).clicked() {
+                self.confirm_overwrite = None;
+                save = Some(Save::Overwrite);
             }
             ui.add_space(4.0);
             ui.label(RichText::new("Overwrite original?").strong());
@@ -1158,8 +1269,8 @@ impl TrimmerTab {
                 save = Some(Save::Separate);
             }
         } else {
-            if button(ui, theme, "Overwrite", Look::Primary, None, true).on_hover_text("Replace the original file with this version").clicked() {
-                self.confirm_overwrite = true;
+            if button(ui, theme, "Overwrite", Look::Primary, None, true).on_hover_text("Replace the original file with this version (the original goes to the Recycle Bin)").clicked() {
+                self.confirm_overwrite = Some(Instant::now());
             }
             if button(ui, theme, "Save as new", Look::Plain, None, true).on_hover_text("A new file next to the original (which stays)").clicked() {
                 save = Some(Save::Joined);
@@ -1322,7 +1433,7 @@ impl TrimmerTab {
                 ctx.memory_mut(|m| m.surrender_focus(id));
             }
         }
-        let dialog_open = self.picker.is_some() || self.confirm_overwrite || self.renaming.is_some();
+        let dialog_open = self.picker.is_some() || self.confirm_overwrite.is_some() || self.renaming.is_some();
         ui.spacing_mut().item_spacing.y = 0.0; // the rows are measured below
         let theme = shared.theme.clone();
         let c = &theme.colors;
@@ -1662,9 +1773,10 @@ impl TrimmerTab {
             let _ = tx.send(ExportMsg::Done(result.map_err(|e| format!("{e:#}"))));
         });
         self.note = None;
-        self.confirm_overwrite = false;
+        self.confirm_overwrite = None;
         self.renaming = None;
-        self.export = Some(Export { sources: l.paths(), rx, progress: 0.0, cancel, overwrite });
+        let state = (l.opened.clone(), l.pieces.clone(), l.mix.clone());
+        self.export = Some(Export { state, sources: l.paths(), rx, progress: 0.0, cancel, overwrite });
     }
 }
 
@@ -2899,7 +3011,12 @@ fn button(ui: &mut egui::Ui, theme: &Theme, text: &str, look: Look, icon: Option
     let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(theme.fonts.button), Color32::PLACEHOLDER);
     let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
     let size = vec2(galley.size().x + icon_w + 28.0, 32.0);
-    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    let (id, rect) = ui.allocate_space(size);
+    if !enabled {
+        // Takes the clicks, or they'd reach the title bar behind it.
+        ui.interact(rect, id.with("off"), Sense::click());
+    }
+    let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, text));
     let hovered = enabled && resp.hovered();
     let down = enabled && resp.is_pointer_button_down_on();
@@ -3510,5 +3627,87 @@ mod tests {
         assert_eq!(rename_problem(&a, "a"), None);
         assert_eq!(rename_problem(&a, "A"), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Real (tiny) files for the clips: an edit only comes back if they're there.
+    fn clips_on_disk(test: &str, names: &[&str]) -> (PathBuf, Vec<Arc<ClipProbe>>) {
+        let dir = std::env::temp_dir().join(format!("snag-aside-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let probes = names.iter().map(|n| {
+            let path = dir.join(n);
+            std::fs::write(&path, n).unwrap();
+            Arc::new(ClipProbe { path, ..(*clip(n, 600)).clone() })
+        });
+        let probes = probes.collect();
+        (dir, probes)
+    }
+
+    #[test]
+    fn unsaved_edits_survive_opening_another_clip() {
+        let (dir, p) = clips_on_disk("keep", &["a.mp4", "b.mp4"]);
+        let (a, b) = (&p[0], &p[1]);
+        let mut t = TrimmerTab::new(&Settings::default());
+        // Untouched: nothing to keep.
+        t.loaded = Some(Loaded::new(a.clone()));
+        assert_eq!(t.load(b.path.clone()), None);
+        assert!(t.aside.is_empty() && t.loading.is_some());
+        // Only a volume changed: kept, and back when the clip is opened again.
+        let mut l = Loaded::new(a.clone());
+        l.mix.mic = 0.5;
+        t.loaded = Some(l);
+        assert_eq!(t.load(b.path.clone()).as_deref(), Some("a.mp4"));
+        assert_eq!(t.load(a.path.clone()), None);
+        assert_eq!(t.loaded.as_ref().unwrap().mix.mic, 0.5);
+        assert!(t.loading.is_none() && t.aside.is_empty());
+        // Two clips, the other one first: still the edit of the clip it was
+        // opened from, also after that clip is renamed in the library.
+        let l = t.loaded.as_mut().unwrap();
+        l.edit(|l| l.pieces.insert(0, Piece::whole(b.clone())));
+        t.park();
+        assert!(t.load(b.path.clone()).is_some());
+        let renamed = dir.join("c.mp4");
+        std::fs::rename(&a.path, &renamed).unwrap();
+        t.follow_rename(&a.path, &renamed);
+        t.load(renamed.clone());
+        let l = t.loaded.as_mut().unwrap();
+        assert_eq!(l.paths(), vec![b.path.clone(), renamed.clone()]);
+        assert!(l.unsaved() && l.undo(TrimMode::Precise));
+        // A file that was replaced meanwhile: the edit doesn't fit it.
+        assert!(t.load(b.path.clone()).is_some());
+        std::fs::write(&renamed, "another, longer file").unwrap();
+        t.load(renamed);
+        assert!(t.loaded.is_none() && t.loading.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_that_ends_later_leaves_the_open_edit_alone() {
+        let (dir, p) = clips_on_disk("late", &["a.mp4", "b.mp4"]);
+        let (a, b) = (&p[0], &p[1]);
+        let mut t = TrimmerTab::new(&Settings::default());
+        let trimmed = |p: &Arc<ClipProbe>| {
+            let mut l = Loaded::new(p.clone());
+            l.edit(|l| l.set_start(60));
+            l
+        };
+        // Overwriting A goes on while B is opened and edited.
+        let l = trimmed(a);
+        let state = (l.opened.clone(), l.pieces.clone(), l.mix.clone());
+        t.loaded = Some(l);
+        t.load(b.path.clone());
+        t.loading = None;
+        t.loaded = Some(trimmed(b));
+        t.saved(state, Some(&a.path));
+        assert!(t.loading.is_none() && t.aside.is_empty());
+        assert_eq!(t.loaded.as_ref().unwrap().pieces[0].start, 60);
+        // Saved as new: nothing left to keep, until it's changed again.
+        let l = t.loaded.as_ref().unwrap();
+        let state = (l.opened.clone(), l.pieces.clone(), l.mix.clone());
+        t.saved(state, None);
+        assert!(!t.loaded.as_ref().unwrap().unsaved() && t.loading.is_none());
+        t.loaded.as_mut().unwrap().mix.clip = 2.0;
+        assert!(t.loaded.as_ref().unwrap().unsaved());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

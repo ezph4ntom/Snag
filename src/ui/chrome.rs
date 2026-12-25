@@ -206,7 +206,7 @@ pub fn title_bar(
 
     // The whole bar is a drag handle; widgets added afterwards sit on top.
     let bar = ui.interact(rect, egui::Id::unique("titlebar"), Sense::click_and_drag());
-    if bar.double_clicked() {
+    if bar_double_clicked(&bar) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
     } else if bar.drag_started_by(egui::PointerButton::Primary) {
         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -266,13 +266,30 @@ pub fn bare_title_bar(ui: &mut egui::Ui, colors: &crate::themes::Colors, content
     let rect = ui.max_rect();
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let bar = ui.interact(rect, egui::Id::unique("titlebar"), Sense::click_and_drag());
-    if bar.double_clicked() {
+    if bar_double_clicked(&bar) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
     } else if bar.drag_started_by(egui::PointerButton::Primary) {
         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
     content(ui, Rect::from_min_max(rect.min, pos2(rect.right() - 3.0 * BUTTON_W, rect.bottom())));
     caption_buttons(ui, colors, rect, maximized);
+}
+
+/// A double-click with both clicks on the empty bar. (egui counts clicks
+/// anywhere: a button that goes away on the first click would leave the
+/// second to the bar, and the window would maximize.)
+fn bar_double_clicked(bar: &egui::Response) -> bool {
+    if !bar.clicked() {
+        return false;
+    }
+    let id = egui::Id::unique("titlebar-click");
+    let now = bar.ctx.input(|i| i.time);
+    let before = bar.ctx.data_mut(|d| {
+        let before = d.get_temp::<f64>(id);
+        d.insert_temp(id, now);
+        before
+    });
+    bar.double_clicked() && before.is_some_and(|t| now - t < 1.0)
 }
 
 /// Minimize, maximize and close at the right of the title bar `rect`.

@@ -213,6 +213,8 @@ pub struct LibraryTab {
     /// Files the trimmer is using (set by the window every frame); they
     /// can't be deleted.
     pub trimmer_files: Vec<PathBuf>,
+    /// Clips renamed (from, to) that the editor hasn't heard of yet.
+    pub renames: Vec<(PathBuf, PathBuf)>,
     /// Messages for the window's toast.
     pub toasts: Vec<String>,
 }
@@ -255,6 +257,7 @@ impl LibraryTab {
             confirm_delete: None,
             delete_key: false,
             trimmer_files: Vec::new(),
+            renames: Vec::new(),
             toasts: Vec::new(),
         }
     }
@@ -1273,6 +1276,7 @@ impl LibraryTab {
         }
         self.last_scan = None;
         log::info!("renamed {} -> {}", from.display(), to.display());
+        self.renames.push((from.to_path_buf(), to.clone()));
         Ok(to)
     }
 

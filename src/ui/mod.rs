@@ -449,6 +449,22 @@ impl App {
         }
     }
 
+    /// Opens a clip in the editor. An unsaved edit of another one is kept
+    /// (said in the corner).
+    fn open_clip(&mut self, path: PathBuf) {
+        self.tell_renames();
+        if let Some(name) = self.trimmer.load(path) {
+            self.toast = Some((format!("Your unsaved edit of {name} is kept until you close this window. Open that clip to go on with it."), Instant::now()));
+        }
+    }
+
+    /// Edits follow the clips renamed in the library.
+    fn tell_renames(&mut self) {
+        for (from, to) in self.library.renames.drain(..) {
+            self.trimmer.follow_rename(&from, &to);
+        }
+    }
+
     /// The editor's "Library" button: like the back button when the
     /// library is where the editor was opened from (forward comes back).
     fn leave_editor(&mut self) {
@@ -513,6 +529,7 @@ impl App {
             let border = egui::Stroke::new(1.0, self.shared.theme.colors.border.0);
             painter.rect_stroke(ctx.content_rect(), 0.0, border, egui::StrokeKind::Inside);
         }
+        self.tell_renames();
         self.track_place();
         self.flush_outbox();
     }
@@ -542,7 +559,7 @@ impl App {
                         self.settings_tab.show_category(settings_tab::Category::Appearance);
                     }
                     if let Some(c) = clip {
-                        self.trimmer.load(c);
+                        self.open_clip(c);
                     }
                     if activate {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1233,7 +1250,7 @@ impl eframe::App for App {
                 Tab::Clips => {
                     self.library.trimmer_files = self.trimmer.files_in_use();
                     if let Some(p) = self.library.ui(ui, &mut self.shared) {
-                        self.trimmer.load(p);
+                        self.open_clip(p);
                     }
                 }
                 Tab::Settings => {
