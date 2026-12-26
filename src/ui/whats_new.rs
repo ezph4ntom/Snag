@@ -26,6 +26,16 @@ pub struct Notes {
 /// Newest first. The top entry must be the current version (tested).
 pub const HISTORY: &[Notes] = &[
     Notes {
+        version: "0.9.5",
+        new: &["Closing Snag's window or updating asks first when an edit isn't saved, or a clip is still being saved."],
+        fixed: &[
+            "Balance sound leaves muted tracks muted.",
+            "After Overwrite, a clip no longer offers the link to its old version.",
+            "A damaged video is no longer saved as an empty clip. Snag says what's wrong and leaves the original alone.",
+            "Undo in the clip editor also takes back volume changes.",
+        ],
+    },
+    Notes {
         version: "0.9.4",
         new: &[],
         fixed: &[
