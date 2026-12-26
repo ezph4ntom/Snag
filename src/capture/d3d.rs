@@ -6,7 +6,7 @@ use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+    D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, D3D11_SDK_VERSION,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -38,13 +38,11 @@ impl D3D {
                 None, // default adapter: the one driving the primary display
                 D3D_DRIVER_TYPE_HARDWARE,
                 HMODULE::default(),
-                // BGRA: capture frames are BGRA. VIDEO: we use the video
-                // processor for color conversion/scaling. PREVENT_...: the
+                // BGRA: capture frames are BGRA. PREVENT_...: the
                 // driver does its work on our thread, not on helper threads
                 // of its own; those run at normal priority, so a game that
                 // keeps every core busy would hold us up through them.
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT
-                    | D3D11_CREATE_DEVICE_VIDEO_SUPPORT
                     | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                 None,
                 D3D11_SDK_VERSION,

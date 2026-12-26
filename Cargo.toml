@@ -1,6 +1,6 @@
 [package]
 name = "snag"
-version = "0.9.3"
+version = "0.9.4"
 edition = "2024"
 description = "Lightweight game-clipping app for Windows (replay buffer, screenshots, trimmer)"
 
@@ -52,6 +52,7 @@ features = [
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dwm",
@@ -104,10 +105,6 @@ panic = "unwind"   # keep unwinding so a panicking worker thread can be logged a
 # while developing, but keep our own crate fast to compile.
 [profile.dev.package."*"]
 opt-level = 2
-
-# Only for tests/gpu_load.rs (compiles a shader to keep the graphics card busy).
-[dev-dependencies]
-windows = { version = "0.62.2", features = ["Win32_Graphics_Direct3D_Fxc"] }
 
 [build-dependencies]
 embed-resource = "3.0.12"

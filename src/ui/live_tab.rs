@@ -36,6 +36,9 @@ pub struct LiveTab {
     /// How wide the preview is on screen, in pixels (what the core shrinks
     /// its frames to; see `shown_width`).
     shown_w: u32,
+    /// Where this pass drew a preview picture (with nothing written on it)
+    /// and its corner radius: see `preview_layer`.
+    pub picture: Option<(Rect, f32)>,
     /// The "Record one app" picker is open, with the windows listed when
     /// it opened (only listed then, and on Refresh).
     picker: Option<Vec<AppWindow>>,
@@ -321,6 +324,8 @@ impl LiveTab {
             if let Some(app) = status.as_ref().filter(|s| s.app_waiting).and_then(|s| s.capturing_app.clone()) {
                 let text = format!("Waiting for {app}...");
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(15.0), Color32::from_gray(170));
+            } else {
+                self.picture = Some((rect, r as f32));
             }
         } else {
             let text = if !shared.connected {

@@ -201,7 +201,7 @@ The core and UI talk over the UI's stdin/stdout, one JSON message per line
 ```
  Windows Graphics Capture        GPU (Direct3D 11)                     CPU                 ffmpeg
  ------------------------   -------------------------------   --------------------   ------------------------
- frame when screen changes ->  copy -> video processor:      ->  read back NV12   ->  upload to encoder GPU
+ frame when screen changes ->  copy -> one small shader:     ->  read back NV12   ->  upload to encoder GPU
  (newest only, mailbox)        BGRA -> NV12, stretch to fill     (0.1 s behind,       NVENC/AMF/QSV/x264
                                                                  never waits)         + AAC audio
                                      ^                                                -> 1 s fMP4 segments
@@ -209,10 +209,18 @@ The core and UI talk over the UI's stdin/stdout, one JSON message per line
  WASAPI loopback (PC audio) -> audio thread: packets placed on the same clock -----^ (named pipe, WAV)
 ```
 
-* **Capture stays on the GPU** through color conversion and scaling (the
-  D3D11 video processor, fixed-function hardware). Only the final
-  encoder-sized NV12 image (1.5 bytes/pixel instead of 4) is read back,
-  because ffmpeg runs as a separate process.
+* **Capture stays on the GPU** through color conversion and scaling (one
+  pixel shader that draws the NV12 bytes). Only the final encoder-sized NV12
+  image (1.5 bytes/pixel instead of 4) is read back, because ffmpeg runs as a
+  separate process. Copy, draw and readback are one piece of work on purpose:
+  the D3D11 video processor used before needs several turns on the card per
+  picture, and next to a game that keeps the card full (Rust without an FPS
+  limit) it only managed about 33 pictures a second.
+* **Enough capture buffers** (`capture/wgc.rs`, `pool_buffers`): a buffer
+  comes back only when the card is done with it. With too few, Windows skips
+  pictures and nothing counts them as dropped, because the recorder just sees
+  no new picture. The log line "the screen moved but gave less than 5 in 6 of
+  the pictures" is the sign of that.
 * **Never waiting for the card** (`capture/convert.rs`): a picture is read
   back a fixed number of ticks after it was converted (`delay_ticks`: 6 up
   to 1920x1200, 3 above), with `D3D11_MAP_FLAG_DO_NOT_WAIT`. A game that
@@ -367,6 +375,7 @@ ffmpeg details that matter (all measured; see comments in `src/encode/ffmpeg.rs`
 | `buffer/` | pacer + recorder + audio thread, frame sources, HLS playlist, clip saving | 2 buffer + clips |
 | `audio/` | WASAPI loopback capture, mixing (volumes up to 200 %: boosted sources get a soft limiter, `mixer::boost`; microphone, PC sound and each app kept apart for separate tracks, `TrackMixer`; app icons, `icons.rs`), test beep source. The Sound tab's "Balance for me" (`ui/sound_tab.rs` `balanced_volumes`) asks the core (`UiToCore::MeasureSound`) to measure the microphone and each app track over the last 2 minutes of the replay buffer recorded since the volumes last changed (`buffer::clip::measure_sound`, `waves::read_rms` on a `concat:` of the buffer files, about 1 s), then sets the volumes with the editor's `waves::balance` | audio |
 | `hotkeys/`, `app/` | hotkey parsing/registration, keyboard hook; core process (tray, focus hook, controller, IPC). The tray icon's menu (`app/tray_menu.rs`) is a small popup window in the colors of the user's theme, drawn in software with Direct2D/DirectWrite; the controller sends it a `MenuState` with every tray update, so it changes while it's open. Pictures of it in every theme, state and scaling: `SNAG_MENU_SHOTS=<folder> cargo test --lib tray_menu_pictures -- --ignored` | 3 hotkeys |
+| `capture/preview.rs`, `ui/live_tab.rs`, `ui/preview_layer.rs` | the Live tab's preview: the core writes small pictures into shared memory, a watcher thread in the window process has the window redraw for each new one. While another app is in front, that thread paints them itself into a click-through layered window over the preview's place (`preview_layer.rs`): Windows lets the app in front use the graphics card first, so next to a game that fills the card the window's own drawing drops to 30-40 pictures a second. The window takes over again when it's in front, pointed at, or something opens over the preview | 1 capture |
 | `sound.rs` | clip sound via `PlaySound` (no audio thread while idle) | 3 hotkeys |
 | `trimmer/`, `ui/trimmer_tab.rs` | probe (frame times from the MP4 index, `mp4index.rs`), preview decoder, fast/precise export of an edit (pieces of one or more clips: one trimmed clip, one joined `_edit` clip via the concat demuxer with per-part `duration`/`outpoint` so video stays frame-exact at joins, or one file per piece); the clip editor, which takes the whole window (`TrimmerTab::top_bar` in `chrome::bare_title_bar`: Library, the clip's name (click to rename), the save buttons and the saving progress / result / "Overwrite original?" in place; `TrimmerTab::body`: the video (click plays, double-click goes full screen), the player row, tools (undo/redo, split, start/end here, remove, piece chips, Fast/Precise, Add clip), time marks (click or drag moves the playhead), the clip's pictures (`filmstrip.rs`; a click only selects a piece, dragging a handle trims and moves the playhead with it) and a row per sound track with the app's own icon, its volume and a waveform in the icon's color (`waves.rs`, `Mix`); "Balance sound" sets those volumes so every track is about as loud as the others over the kept parts (`waves::loudness`: EBU R128-style gated loudness from the RMS levels the waveform reader already keeps, so no extra ffmpeg run; `balance`: the tracks' average, lowered by up to 6 dB when a quiet track can't be raised that far; a track more than 15 dB under the loudest counts as background and is left alone; the button then offers "Undo balance" until a slider moves); undo/redo of every change to the pieces; a full-screen player (`fullscreen_ui`: the window goes full screen, `chrome::set_fullscreen` turns off the resize edges, a seek bar over the whole edit, controls that hide while playing)). Leaving the editor parks it (`park`: paused, files released, the edit kept for Forward or reopening the same clip); opening another clip sets an unsaved edit aside (`TrimmerTab::aside`, in memory only) until its clip is opened again; Overwrite sends the original to the Recycle Bin (`recycle_original`) | 4 trimmer |
 | `library.rs`, `ui/library_tab.rs`, `ui/hover_preview.rs` | clip library (favorites, collections, upload records and the "App names" switch in `library.json`), cards (title: file name or the app it came from, click to see the other; right-click: upload to Streamable or Litterbox), thumbnails, a silent preview on the thumbnail while the mouse rests on it (`hover_preview.rs`: 3 to 6 short bits from across the clip, one ffmpeg per bit with the graphics card's decoder when there is one, the next bit started while one plays, killed when the mouse leaves), delete to the Recycle Bin (any listed video directly in the clips folder or an added folder, `library::deletable`), Uploads list (each upload keeps its own picture in `thumbs\uploads`, so it stays after the clip is deleted; for older Streamable uploads whose clip is gone it's downloaded once from Streamable's public video info, `streamable::picture`; Litterbox has none; Forget / Remove expired delete it), Streamable login | library |

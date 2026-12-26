@@ -26,6 +26,14 @@ pub struct Notes {
 /// Newest first. The top entry must be the current version (tested).
 pub const HISTORY: &[Notes] = &[
     Notes {
+        version: "0.9.4",
+        new: &[],
+        fixed: &[
+            "Clips stay smooth when a game uses the whole graphics card, for example with no frame limit.",
+            "The live preview stays smooth on your second screen while you play.",
+        ],
+    },
+    Notes {
         version: "0.9.3",
         new: &[
             "Overwrite in the clip editor puts the original in the Recycle Bin.",

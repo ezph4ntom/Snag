@@ -238,7 +238,7 @@ fn fmt_elapsed(seconds: u64) -> String {
 
 /// A bitmap Direct2D can draw into and a layered window can show
 /// (premultiplied BGRA, top row first).
-struct Surface {
+pub(crate) struct Surface {
     dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
@@ -247,7 +247,7 @@ struct Surface {
 }
 
 impl Surface {
-    fn new(w: i32, h: i32) -> Result<Surface> {
+    pub(crate) fn new(w: i32, h: i32) -> Result<Surface> {
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -277,7 +277,12 @@ impl Surface {
         }
     }
 
-    fn pixels(&mut self) -> &mut [u8] {
+    /// (width, height) in pixels.
+    pub(crate) fn size(&self) -> (i32, i32) {
+        (self.size.cx, self.size.cy)
+    }
+
+    pub(crate) fn pixels(&mut self) -> &mut [u8] {
         // SAFETY: the bitmap has w * h * 4 bytes for as long as we own it;
         // GdiFlush finishes any drawing still queued for it.
         unsafe {
@@ -288,7 +293,7 @@ impl Surface {
 
     /// Shows the bitmap as the contents of a layered window. `at`: also move
     /// the window there (and give it the bitmap's size).
-    fn show_in(&self, hwnd: HWND, at: Option<POINT>) -> Result<()> {
+    pub(crate) fn show_in(&self, hwnd: HWND, at: Option<POINT>) -> Result<()> {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,

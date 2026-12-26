@@ -388,6 +388,12 @@ struct Report {
     missed: u64,
     /// Ticks whose picture the GPU hadn't finished.
     late: u64,
+    /// Ticks with a new picture, and seconds that had some movement but
+    /// fewer than 5 in 6 new pictures.
+    new: u64,
+    slow_seconds: u32,
+    /// New pictures in the current second.
+    second: u32,
     /// Longest waits.
     woke_late: Duration,
     picture: Duration,
@@ -396,11 +402,19 @@ struct Report {
 
 impl Report {
     fn new() -> Report {
-        Report { since: Instant::now(), missed: 0, late: 0, woke_late: Duration::ZERO, picture: Duration::ZERO, queue: Duration::ZERO }
+        Report { since: Instant::now(), missed: 0, late: 0, new: 0, slow_seconds: 0, second: 0, woke_late: Duration::ZERO, picture: Duration::ZERO, queue: Duration::ZERO }
     }
 
     /// Logs the drops so far, if any, and starts over.
     fn write(&mut self, stats: &Stats) {
+        if self.slow_seconds > 0 {
+            log::info!(
+                "{} new pictures in the last {} s; in {} of those seconds the screen moved but gave less than 5 in 6 of the pictures",
+                self.new,
+                self.since.elapsed().as_secs(),
+                self.slow_seconds
+            );
+        }
         let dropped = self.missed + self.late;
         if dropped > 0 {
             log::warn!(
@@ -636,6 +650,8 @@ fn pacer_main(
                 pool.free.push(buf.clone());
                 last = buf;
                 frame_no += 1;
+                report.new += 1;
+                report.second += 1;
             }
             Produced::Unchanged => {
                 pool.free.push(buf);
@@ -661,6 +677,14 @@ fn pacer_main(
         }
         report.queue = report.queue.max(sending.elapsed());
         tick += 1;
+        if tick.is_multiple_of(cfg.fps as u64) {
+            // A still screen gives a few pictures a second (a clock, a blinking
+            // cursor); a moving one that gives 20 to 50 looks slow.
+            if report.second >= cfg.fps / 3 && report.second < cfg.fps * 5 / 6 {
+                report.slow_seconds += 1;
+            }
+            report.second = 0;
+        }
 
         if report.since.elapsed() >= REPORT_EVERY {
             report.write(&session.stats);

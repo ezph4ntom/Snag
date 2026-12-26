@@ -31,10 +31,16 @@ use windows::core::IInspectable;
 use super::d3d::D3D;
 
 const PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
-/// Capture buffers. With 2, one sits in our mailbox and one is queued, so if
-/// nobody collects in time the compositor has nowhere to write and silently
-/// skips a frame. 3 leaves headroom.
-const POOL_BUFFERS: i32 = 3;
+
+/// How many pictures Windows may have in flight for us. A buffer comes back
+/// only when the graphics card is done with it, not when we close the frame.
+/// With 3, a game that keeps the card full used them all up: capture stalled
+/// ~20 ms at a time and clips had 35 different pictures a second instead of 60
+/// (Rust, 2026-12). With 8 they had 60. A buffer is 8 MB at 1080p and 33 MB at
+/// 4K, so big screens get fewer.
+fn pool_buffers(size: SizeInt32) -> i32 {
+    if size.Width as i64 * size.Height as i64 <= 2560 * 1600 { 8 } else { 6 }
+}
 
 /// State shared by the callback thread and the pacer thread.
 struct Shared {
@@ -66,7 +72,7 @@ impl Shared {
         if let (Ok(content), Ok(mut ps)) = (frame.ContentSize(), self.pool_size.lock()) {
             if content.Width != ps.Width || content.Height != ps.Height {
                 let new = SizeInt32 { Width: content.Width.max(1), Height: content.Height.max(1) };
-                if pool.Recreate(&self.device, PIXEL_FORMAT, POOL_BUFFERS, new).is_ok() {
+                if pool.Recreate(&self.device, PIXEL_FORMAT, pool_buffers(new), new).is_ok() {
                     log::info!("capture size changed to {}x{}", new.Width, new.Height);
                     *ps = new;
                 }
@@ -138,7 +144,7 @@ impl WgcCapture {
 
         // "Free-threaded" pool: no dispatcher queue / message loop needed, and
         // any thread may call TryGetNextFrame.
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt_device, PIXEL_FORMAT, POOL_BUFFERS, size)?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt_device, PIXEL_FORMAT, pool_buffers(size), size)?;
         let session = pool.CreateCaptureSession(&item)?;
 
         let shared = Arc::new(Shared {

@@ -12,6 +12,7 @@ mod chrome;
 mod dialogs;
 mod hover_preview;
 mod live_tab;
+mod preview_layer;
 mod quality_tab;
 mod library_tab;
 mod search;
@@ -177,6 +178,10 @@ struct App {
     /// Whether the core is currently sending preview frames.
     /// What the core was last told about the preview: (wanted, smooth, width).
     preview_sent: (bool, bool, u32),
+    /// The preview while another app is in front.
+    preview_layer: preview_layer::PreviewLayer,
+    /// This window.
+    hwnd: Option<isize>,
     /// Tab bar being dragged: the edge it would dock to.
     dock_target: Option<crate::config::TabDock>,
     /// Icons-only side bar: open (showing names) while hovered.
@@ -190,6 +195,8 @@ struct App {
     /// The latest note from the core and when it appeared (shown briefly
     /// as a toast in the corner).
     toast: Option<(String, Instant)>,
+    /// Where the last pass drew it.
+    toast_rect: Option<egui::Rect>,
     /// The settings search in the title bar ("" = not searching).
     search: String,
 }
@@ -270,9 +277,15 @@ pub fn run(args: UiArgs) -> Result<()> {
                     }
                 }
             });
-            // Redraw when the core writes a new preview frame (only then).
+            // Redraw when the core writes a new preview frame (only then), or
+            // paint it straight into the layer while another app is in front.
+            let preview_layer = preview_layer::PreviewLayer::default();
             let pctx = ctx.clone();
-            crate::capture::preview::watch(move || pctx.request_repaint());
+            // Not `request_repaint()`: egui draws twice for each of those, and next
+            // to a game that keeps the graphics card full the window then falls
+            // behind (measured: 35 new pictures a second instead of 50). Any
+            // delay at all means one redraw.
+            crate::capture::preview::watch(preview_layer.painter(move || pctx.request_repaint_after(Duration::from_micros(1))));
 
             let mut trimmer = trimmer_tab::TrimmerTab::new(&settings);
             if let Some(clip) = &args.clip {
@@ -318,6 +331,9 @@ pub fn run(args: UiArgs) -> Result<()> {
                 minimize_pending: if minimized { hwnd } else { None },
                 logo: None,
                 preview_sent: (false, false, 0),
+                preview_layer,
+                hwnd,
+                toast_rect: None,
                 dock_target: None,
                 tab_bar_size: egui::vec2(160.0, 44.0),
                 bar_open: false,
@@ -993,6 +1009,7 @@ impl App {
     /// The latest note ("Saved Clip_...", errors) for a few seconds, bottom
     /// right.
     fn draw_toast(&mut self, ctx: &egui::Context) {
+        self.toast_rect = None;
         let Some((text, since)) = &self.toast else { return };
         let is_error = text.contains("fail") || text.contains("rror") || text.contains("Could not");
         let life = if is_error { 9.0 } else { 4.5 };
@@ -1010,6 +1027,7 @@ impl App {
         let size = galley.size() + egui::vec2(28.0, 20.0);
         // Top right, just under the title bar (never over the buttons).
         let rect = egui::Rect::from_min_size(egui::pos2(screen.right() - size.x - 18.0, screen.top() + chrome::TITLE_H + 12.0), size);
+        self.toast_rect = Some(rect);
         painter.rect_filled(rect.translate(egui::vec2(0.0, 2.0)), 10.0, Color32::from_black_alpha(30));
         painter.rect_filled(rect, 10.0, c.panel.0);
         painter.rect_stroke(rect, 10.0, egui::Stroke::new(1.0, if is_error { c.error.0 } else { c.border.0 }), egui::StrokeKind::Inside);
@@ -1077,6 +1095,12 @@ impl eframe::App for App {
             self.flush_outbox();
             crate::capture::preview::WATCHING.store(want_preview, std::sync::atomic::Ordering::Relaxed);
             crate::capture::preview::WATCH_FAST.store(smooth, std::sync::atomic::Ordering::Relaxed);
+        }
+        // While another app is in front, the preview has its own layer.
+        let picture = self.live.picture.take().filter(|_| want_preview);
+        let picture = picture.filter(|(r, _)| self.toast_rect.is_none_or(|t| !t.intersects(*r)) && preview_layer::uncovered(ctx, *r));
+        if let Some(hwnd) = self.hwnd {
+            self.preview_layer.update(ctx, hwnd, picture);
         }
         // Sound levels: meters on the Sound tab (and search results), only
         // the list of sources for the Live tab's "Sound in clips".
