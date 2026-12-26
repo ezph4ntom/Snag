@@ -49,7 +49,10 @@ key or combination (Esc cancels).
 - [ ] Trimmer: the full-screen button (or F) fills the screen with the clip; the controls hide while it plays and come back when you move the mouse; Esc goes back
 - [ ] Trimmer: drag the Microphone slider to 0 on a clip you talk in, save it: your voice is gone, the game's sound isn't
 - [ ] Trimmer: on a new clip with Discord or Spotify playing, each app has its own row with a waveform; turn one app down, save it: only that app is quieter
-- [ ] Trimmer: "Balance sound" on a clip where you talk quietly over a loud game: the sliders move, and the saved clip has your voice and the game at about the same loudness; "Undo balance" puts them back
+- [ ] Trimmer: "Balance sound" on a clip where you talk quietly over a loud game: the sliders move, and the saved clip has your voice and the game at about the same loudness; "Undo balance" puts them back; a track at 0 % stays muted
+- [ ] Trimmer: change a volume, then trim: Ctrl+Z takes back the trim, then the volume
+- [ ] Trimmer: with an unsaved edit, close the window: it asks first ("Keep editing" / "Close without saving"); the same while a clip is being saved
+- [ ] Upload a clip, trim it and choose Overwrite: its card offers Upload again, and the Uploads list marks the old link "Older version"
 - [ ] Trimmer: one click on the video plays/pauses it; clicking the clip's pictures doesn't move the playhead, clicking the time marks above them does; dragging a handle moves the video with it
 - [ ] Trimmer: click the clip's name to rename it (Enter saves, Esc cancels); a name that's taken turns red
 - [ ] Trimmer: the mouse's back button (or the Library button) goes back to your clips and pauses the clip; the forward button brings the edit back

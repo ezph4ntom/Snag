@@ -78,12 +78,17 @@ impl Strip {
 /// Edits kept for Ctrl+Z.
 const UNDO_LIMIT: usize = 200;
 
+/// A volume changed again this soon belongs to the same undo step (the
+/// first click of a double-click moves the slider, the second resets it).
+const VOLUME_STEP: Duration = Duration::from_millis(500);
+
 /// The edit at one moment, for undo/redo.
 #[derive(Clone)]
 struct Snapshot {
     pieces: Vec<Piece>,
     sel: usize,
     playhead: usize,
+    mix: Mix,
 }
 
 /// The same pieces (same clips, same frames), in the same order.
@@ -136,15 +141,20 @@ struct Loaded {
     /// they're still as it set them, the button offers to undo it), and a
     /// word on the tracks it left alone.
     balanced: Option<(Mix, Mix, String)>,
-    /// Whether any track of the clips read so far has sound, for that
-    /// many finished clips (worked out once, not every frame).
-    sound_check: Option<(usize, bool)>,
+    /// Whether any track that isn't muted has sound in the clips read so
+    /// far, for that many finished clips and those muted tracks (worked out
+    /// once, not every frame).
+    sound_check: Option<(usize, Vec<bool>, bool)>,
     drag: Option<Drag>,
     /// The time marks are pressed: whether it was playing before (it goes
     /// on when they're let go).
     scrub_resume: Option<bool>,
     /// The edit before a handle drag started (undone as one step).
     drag_before: Option<Snapshot>,
+    /// The edit before a volume slider was pressed (the same).
+    volume_before: Option<Snapshot>,
+    /// When the last undo step was recorded, if it was a volume.
+    volume_step: Option<Instant>,
     /// Ctrl+Z / Ctrl+Y.
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
@@ -180,6 +190,8 @@ impl Loaded {
             drag: None,
             scrub_resume: None,
             drag_before: None,
+            volume_before: None,
+            volume_step: None,
             undo: Vec::new(),
             redo: Vec::new(),
             last_activity: Instant::now(),
@@ -197,7 +209,7 @@ impl Loaded {
         self.playing = None;
         self.scrub_resume = None;
         self.drag = None;
-        if let Some(before) = self.drag_before.take() {
+        if let Some(before) = self.drag_before.take().or(self.volume_before.take()) {
             self.record(before);
         }
         self.release(None, false);
@@ -209,10 +221,14 @@ impl Loaded {
     }
 
     fn snapshot(&self) -> Snapshot {
-        Snapshot { pieces: self.pieces.clone(), sel: self.sel, playhead: self.playhead }
+        Snapshot { pieces: self.pieces.clone(), sel: self.sel, playhead: self.playhead, mix: self.mix.clone() }
     }
 
-    /// Runs `f` as one undoable step (if it changed the pieces).
+    fn is_at(&self, s: &Snapshot) -> bool {
+        same_pieces(&s.pieces, &self.pieces) && s.mix == self.mix
+    }
+
+    /// Runs `f` as one undoable step (if it changed the pieces or volumes).
     fn edit<R>(&mut self, f: impl FnOnce(&mut Loaded) -> R) -> R {
         let before = self.snapshot();
         let r = f(self);
@@ -220,14 +236,38 @@ impl Loaded {
         r
     }
 
-    /// Remembers `before` for Ctrl+Z if the pieces have changed since.
+    /// Remembers `before` for Ctrl+Z if the pieces or volumes have changed
+    /// since.
     fn record(&mut self, before: Snapshot) {
-        if !same_pieces(&before.pieces, &self.pieces) {
+        if !self.is_at(&before) {
             self.undo.push(before);
             if self.undo.len() > UNDO_LIMIT {
                 self.undo.remove(0);
             }
             self.redo.clear();
+            self.volume_step = None;
+        }
+    }
+
+    /// The volume sliders were drawn; the volumes were `before` until then.
+    /// `held`: a mouse button is down, so a slider may still be moving (all
+    /// of a drag is one undo step).
+    fn volumes_drawn(&mut self, before: Mix, held: bool) {
+        if before != self.mix && self.volume_before.is_none() {
+            self.volume_before = Some(Snapshot { mix: before, ..self.snapshot() });
+        }
+        if held {
+            return;
+        }
+        let Some(before) = self.volume_before.take() else { return };
+        if self.volume_step.take().is_some_and(|t| t.elapsed() < VOLUME_STEP) {
+            // Part of the step before; none at all if that's undone by it.
+            if self.undo.last().is_some_and(|s| self.is_at(s)) {
+                self.undo.pop();
+            }
+        } else if !self.is_at(&before) {
+            self.record(before);
+            self.volume_step = Some(Instant::now());
         }
     }
 
@@ -248,6 +288,12 @@ impl Loaded {
     }
 
     fn restore(&mut self, s: Snapshot, mode: TrimMode) {
+        self.volume_before = None;
+        self.volume_step = None;
+        self.mix = s.mix;
+        if same_pieces(&s.pieces, &self.pieces) {
+            return; // only volumes: playback goes on
+        }
         self.playing = None;
         self.drag = None;
         self.drag_before = None;
@@ -315,7 +361,7 @@ impl Loaded {
         for p in self.pieces.iter_mut().chain(&mut self.saved.0) {
             swap(&mut p.probe);
         }
-        let saved = self.undo.iter_mut().chain(self.redo.iter_mut()).chain(self.drag_before.iter_mut());
+        let saved = self.undo.iter_mut().chain(self.redo.iter_mut()).chain(self.drag_before.iter_mut()).chain(self.volume_before.iter_mut());
         for s in saved {
             for p in &mut s.pieces {
                 swap(&mut p.probe);
@@ -1000,7 +1046,9 @@ impl TrimmerTab {
     }
 
     /// Work that must happen even while the window is minimized.
-    pub fn poll_background(&mut self, _settings: &Settings) {
+    /// Whether a save has just ended.
+    pub fn poll_background(&mut self, _settings: &Settings) -> bool {
+        let mut saved = false;
         if let Some((path, rx)) = &self.loading {
             if let Ok(result) = rx.try_recv() {
                 match result {
@@ -1055,6 +1103,7 @@ impl TrimmerTab {
                 }
             }
             if let Some(r) = done {
+                saved = true;
                 let ex = self.export.take().expect("just used");
                 self.note = Some(match r {
                     Ok(paths) => {
@@ -1072,6 +1121,7 @@ impl TrimmerTab {
                 });
             }
         }
+        saved
     }
 
     /// The "Add clip" list is open (it shows the library's clips).
@@ -1132,6 +1182,33 @@ impl TrimmerTab {
     /// An edit was left and can be gone back to.
     pub fn has_parked(&self) -> bool {
         self.parked && self.loaded.is_some()
+    }
+
+    /// The clips whose edits aren't saved, which closing the window would
+    /// lose (the open one first). An edit that's being saved right now
+    /// isn't one of them, nor one whose clip is gone.
+    pub fn unsaved_edits(&self) -> Vec<String> {
+        let being_saved = |l: &Loaded| {
+            self.export.as_ref().is_some_and(|e| e.state.0 == l.opened && same_pieces(&e.state.1, &l.pieces) && e.state.2 == l.mix)
+        };
+        self.loaded
+            .iter()
+            .chain(self.aside.iter().rev().map(|a| &a.edit))
+            .filter(|l| l.unsaved() && !being_saved(l) && l.paths().iter().all(|p| p.exists()))
+            .map(|l| l.opened.file_name().unwrap_or_default().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// A clip is being saved.
+    pub fn saving(&self) -> bool {
+        self.export.is_some()
+    }
+
+    /// Stops the save (it takes a moment: see `saving`).
+    pub fn cancel_save(&self) {
+        if let Some(e) = &self.export {
+            e.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Files the editor is using (open, opening, being added or exported).
@@ -1202,7 +1279,7 @@ impl TrimmerTab {
         let c = &theme.colors;
         if let Some(ex) = &self.export {
             if button(ui, theme, "Cancel", Look::Plain, None, true).on_hover_text("Stop saving").clicked() {
-                ex.cancel.store(true, Ordering::Relaxed);
+                self.cancel_save();
             }
             ui.label(RichText::new(format!("{:.0}%", ex.progress * 100.0)).color(c.text_dim.0));
             let (r, resp) = ui.allocate_exact_size(vec2(170.0, 6.0), Sense::hover());
@@ -1433,7 +1510,10 @@ impl TrimmerTab {
                 ctx.memory_mut(|m| m.surrender_focus(id));
             }
         }
-        let dialog_open = self.picker.is_some() || self.confirm_overwrite.is_some() || self.renaming.is_some();
+        let dialog_open = self.picker.is_some()
+            || self.confirm_overwrite.is_some()
+            || self.renaming.is_some()
+            || ctx.memory(|m| m.top_modal_layer().is_some());
         ui.spacing_mut().item_spacing.y = 0.0; // the rows are measured below
         let theme = shared.theme.clone();
         let c = &theme.colors;
@@ -1602,6 +1682,7 @@ impl TrimmerTab {
         let has_sound = l.pieces.iter().any(|p| p.probe.audio_tracks > 0);
         let all_label = Rect::from_min_max(strip_row.min, pos2(track_x.min, strip_row.bottom()));
         let all = Row { track: Track::All, name: "All sound".into(), letter: String::new(), color: c.text.0 };
+        let volumes = l.mix.clone();
         track_label(ui, all_label, &theme, &all, true, &mut self.icons, if has_sound { Some(&mut l.mix.clip) } else { None });
         ruler_ui(ui, ruler, l, mode, c);
         strip_ui(ui, strip, l, c, mode);
@@ -1646,6 +1727,7 @@ impl TrimmerTab {
             });
             bottom = out.inner.inner_rect.bottom();
         }
+        l.volumes_drawn(volumes, ctx.input(|i| i.pointer.any_down()));
         // The playhead, from the time marks down through every row.
         let px = track_x.min + track_x.span() * (l.playhead as f32 / (l.probe.frame_count() - 1).max(1) as f32);
         draw_playhead(ui.painter(), px, ruler.bottom() - 9.0, bottom, c);
@@ -2467,8 +2549,11 @@ fn balance_button(ui: &mut egui::Ui, theme: &Theme, l: &mut Loaded, rows: &[Row]
         let (before, tip) = (before.clone(), format!("Put the volumes back the way they were.{left}"));
         let b = button(ui, theme, "Undo balance", Look::Plain, Some(&icon_undo), true);
         if b.on_hover_text(tip).clicked() {
-            l.mix = before;
-            l.balanced = None;
+            // (`balanced` stays: the button is right again after Ctrl+Z.)
+            l.edit(|l| l.mix = before);
+            if l.balanced.as_ref().is_some_and(|b| b.1 == l.mix) {
+                l.balanced = None; // it had changed nothing
+            }
         }
         return;
     }
@@ -2477,20 +2562,28 @@ fn balance_button(ui: &mut egui::Ui, theme: &Theme, l: &mut Loaded, rows: &[Row]
     let tip = if reading {
         "Reading the clip's sound..."
     } else if !has_sound {
-        "These tracks have no sound to balance"
+        "These tracks have no sound to balance (tracks at 0 % stay muted)"
     } else {
-        "Makes your voice and each app about as loud as each other, in the parts you keep. You can still move the sliders after."
+        "Makes your voice and each app about as loud as each other, in the parts you keep. Tracks at 0 % stay muted. You can still move the sliders after."
     };
     let b = button(ui, theme, "Balance sound", Look::Outline, Some(&icon_balance), has_sound);
     if b.on_hover_text(tip).clicked() {
-        balance_sound(l, rows, mode);
+        l.edit(|l| balance_sound(l, rows, mode));
     }
+}
+
+/// The track is turned all the way down: Balance sound leaves it there.
+fn is_muted(l: &Loaded, row: &Row) -> bool {
+    row.track.volume(&l.mix) <= 0.0
 }
 
 /// The lines the Undo balance tip adds about tracks it left alone ("" when
 /// every track was balanced), each starting on a new line.
-fn left_alone(quiet: &[&str], silent: &[&str]) -> String {
+fn left_alone(muted: &[&str], quiet: &[&str], silent: &[&str]) -> String {
     let mut out = String::new();
+    if !muted.is_empty() {
+        out += &format!("\n\n{} stayed muted (0 %).", muted.join(", "));
+    }
     if !quiet.is_empty() {
         out += &format!("\n\n{} stayed as it was: far quieter than the rest, so it counts as background.", quiet.join(", "));
     }
@@ -2500,21 +2593,24 @@ fn left_alone(quiet: &[&str], silent: &[&str]) -> String {
     out
 }
 
-/// Whether any row's track has sound (louder than -50 dB) in the clips
-/// read so far; worked out again only when another clip has been read.
+/// Whether any row's track that isn't muted has sound (louder than -50 dB)
+/// in the clips read so far; worked out again only when another clip has
+/// been read or a track is muted or turned up.
 fn has_sound(l: &mut Loaded, rows: &[Row]) -> bool {
     let done = l.waves.len();
-    if let Some((n, yes)) = l.sound_check
-        && n == done
+    let muted: Vec<bool> = rows.iter().map(|r| is_muted(l, r)).collect();
+    if let Some((n, m, yes)) = &l.sound_check
+        && *n == done
+        && *m == muted
     {
-        return yes;
+        return *yes;
     }
     let loud = crate::trimmer::waves::level_of(10f32.powf(-50.0 / 20.0));
     let yes = l.waves.iter().any(|(probe, w)| {
-        let tracks: Vec<usize> = rows.iter().filter_map(|r| r.track.index_in(probe)).collect();
+        let tracks: Vec<usize> = rows.iter().zip(&muted).filter(|(_, m)| !**m).filter_map(|(r, _)| r.track.index_in(probe)).collect();
         w.with_rms(|all| tracks.iter().any(|&i| all.get(i).is_some_and(|t| t.iter().any(|v| *v > loud))))
     });
-    l.sound_check = Some((done, yes));
+    l.sound_check = Some((done, muted, yes));
     yes
 }
 
@@ -2546,9 +2642,18 @@ fn rows_loudness(l: &Loaded, rows: &[Row], mode: TrimMode) -> Vec<Option<f32>> {
         .collect()
 }
 
-/// Sets each row's volume so the tracks end up about equally loud.
+/// Sets each row's volume so the tracks end up about equally loud. Muted
+/// tracks stay muted (and don't count for the others): a voice turned off
+/// must not come back.
 fn balance_sound(l: &mut Loaded, rows: &[Row], mode: TrimMode) {
-    let loud = rows_loudness(l, rows, mode);
+    let mut loud = rows_loudness(l, rows, mode);
+    let mut muted = Vec::new();
+    for (row, loud) in rows.iter().zip(&mut loud) {
+        if is_muted(l, row) {
+            *loud = None;
+            muted.push(row.name.as_str());
+        }
+    }
     let gains: Vec<Option<f32>> = crate::trimmer::waves::balance(&loud, &vec![Mix::MAX; loud.len()])
         .into_iter()
         .map(|g| g.map(|g| (g.max(0.05) * 100.0).round() / 100.0))
@@ -2562,10 +2667,11 @@ fn balance_sound(l: &mut Loaded, rows: &[Row], mode: TrimMode) {
         match (gain, loud) {
             (Some(g), _) => row.track.set_volume(&mut l.mix, g),
             (None, Some(_)) => quiet.push(row.name.as_str()),
+            (None, None) if muted.contains(&row.name.as_str()) => {}
             (None, None) => silent.push(row.name.as_str()),
         }
     }
-    l.balanced = Some((before, l.mix.clone(), left_alone(&quiet, &silent)));
+    l.balanced = Some((before, l.mix.clone(), left_alone(&muted, &quiet, &silent)));
 }
 
 /// A thin slider from 0 to `max` (a mark at 1 = 100 %, which it snaps to;
@@ -3386,6 +3492,101 @@ mod tests {
     }
 
     #[test]
+    fn undo_covers_the_volumes() {
+        let mode = TrimMode::Precise;
+        let mut l = Loaded::new(clip("a.mp4", 600));
+        // One frame with a slider at `v`.
+        let slide = |l: &mut Loaded, v: f32, held: bool| {
+            let before = l.mix.clone();
+            l.mix.mic = v;
+            l.volumes_drawn(before, held);
+        };
+        l.playhead = 120;
+        l.edit(|l| l.split(mode));
+        // A whole drag is one step, also when the button is let go later.
+        for v in [0.9, 0.6, 0.3, 0.3] {
+            slide(&mut l, v, true);
+        }
+        assert_eq!(l.undo.len(), 1);
+        slide(&mut l, 0.3, false);
+        slide(&mut l, 0.3, false);
+        assert_eq!(l.undo.len(), 2);
+        // The volume comes back first, then the cut.
+        assert!(l.undo(mode));
+        assert_eq!((l.mix.mic, l.pieces.len()), (1.0, 2));
+        assert!(l.undo(mode));
+        assert_eq!((l.mix.mic, l.pieces.len()), (1.0, 1));
+        assert!(l.redo(mode) && l.redo(mode) && !l.redo(mode));
+        assert_eq!((l.mix.mic, l.pieces.len()), (0.3, 2));
+        // Undoing only a volume leaves the playhead (and playback) alone.
+        l.playhead = 300;
+        l.playing = Some((Instant::now(), 300));
+        assert!(l.undo(mode));
+        assert!(l.playing.is_some() && l.playhead == 300);
+        // A double-click: its first click moves the slider, the second one
+        // resets it. One step in all, or none if that changes nothing.
+        l.undo.clear();
+        slide(&mut l, 0.7, true);
+        slide(&mut l, 0.7, false);
+        slide(&mut l, 1.0, false);
+        assert!(l.undo.is_empty());
+        l.mix.mic = 0.4;
+        slide(&mut l, 0.7, false);
+        slide(&mut l, 1.0, false);
+        assert_eq!(l.undo.len(), 1);
+        assert!(l.undo(mode) && l.mix.mic == 0.4);
+        // Leaving the editor during a drag keeps the step.
+        slide(&mut l, 0.8, true);
+        l.put_to_sleep();
+        assert!(l.undo(mode) && l.mix.mic == 0.4);
+    }
+
+    #[test]
+    fn balance_sound_leaves_muted_tracks_muted() {
+        let names = ["All sound", "PC sound", "Microphone", "Game", "Discord"].map(String::from).to_vec();
+        let p = Arc::new(ClipProbe { audio_tracks: 5, separate_audio: true, track_names: names, ..(*clip("a.mp4", 600)).clone() });
+        let mode = TrimMode::Precise;
+        // The voice is loudest, Discord the quietest.
+        let level = |db: f32| vec![crate::trimmer::waves::level_of(10f32.powf(db / 20.0)); 1000];
+        let load = || {
+            let mut l = Loaded::new(p.clone());
+            l.waves = vec![(p.clone(), Waves::with_levels([-18.0, -20.0, -18.0, -22.0, -30.0].map(level).to_vec()))];
+            l
+        };
+        let rows = track_rows(&load().pieces, true);
+        let row = |name: &str| rows.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("no {name}"));
+        let volume = |l: &Loaded, name: &str| row(name).track.volume(&l.mix);
+        let (mic, game, discord) = ("Microphone", "Game", "Discord");
+
+        let mut l = load();
+        l.edit(|l| balance_sound(l, &rows, mode));
+        assert!(volume(&l, mic) < 1.0 && volume(&l, discord) > 1.0);
+        // The voice muted: it stays muted, and the others are balanced as if
+        // it weren't there.
+        let mut l = load();
+        l.edit(|l| row(mic).track.set_volume(&mut l.mix, 0.0));
+        let muted = l.mix.clone();
+        assert!(has_sound(&mut l, &rows));
+        l.edit(|l| balance_sound(l, &rows, mode));
+        assert_eq!(volume(&l, mic), 0.0);
+        assert!(volume(&l, game) < 1.0 && volume(&l, discord) > 1.0);
+        assert!(l.balanced.as_ref().unwrap().2.contains("Microphone stayed muted"));
+        // Ctrl+Z takes the balancing back, not the muting.
+        assert!(l.undo(mode));
+        assert!(l.mix == muted && l.undo(mode) && l.mix == Mix::default());
+        // Everything muted: nothing to balance, until one is turned up.
+        for r in &rows {
+            r.track.set_volume(&mut l.mix, 0.0);
+        }
+        assert!(!has_sound(&mut l, &rows));
+        let before = l.mix.clone();
+        balance_sound(&mut l, &rows, mode);
+        assert_eq!(l.mix, before);
+        row(game).track.set_volume(&mut l.mix, 0.5);
+        assert!(has_sound(&mut l, &rows));
+    }
+
+    #[test]
     fn timeline_marks_never_crowd() {
         // (px per second, label width) -> (labelled every, small marks every)
         assert_eq!(mark_steps(100.0, 50.0), (1.0, 0.1));
@@ -3678,6 +3879,39 @@ mod tests {
         std::fs::write(&renamed, "another, longer file").unwrap();
         t.load(renamed);
         assert!(t.loaded.is_none() && t.loading.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_would_lose_every_unsaved_edit() {
+        let (dir, p) = clips_on_disk("close", &["a.mp4", "b.mp4", "c.mp4"]);
+        let mut t = TrimmerTab::new(&Settings::default());
+        assert!(t.unsaved_edits().is_empty() && !t.saving());
+        t.loaded = Some(Loaded::new(p[0].clone()));
+        assert!(t.unsaved_edits().is_empty());
+        // One edit set aside (only a volume), one open (also when parked).
+        t.loaded.as_mut().unwrap().mix.mic = 0.0;
+        t.load(p[1].path.clone());
+        t.loading = None;
+        let mut l = Loaded::new(p[1].clone());
+        l.edit(|l| l.set_start(60));
+        t.loaded = Some(l);
+        t.park();
+        assert_eq!(t.unsaved_edits(), ["b.mp4", "a.mp4"]);
+        // The open one is being saved: it isn't lost, unless it's changed
+        // again meanwhile.
+        let l = t.loaded.as_ref().unwrap();
+        let state = (l.opened.clone(), l.pieces.clone(), l.mix.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        t.export = Some(Export { state, sources: l.paths(), rx: channel().1, progress: 0.0, cancel: cancel.clone(), overwrite: false });
+        assert!(t.saving() && t.unsaved_edits() == ["a.mp4"]);
+        t.loaded.as_mut().unwrap().edit(|l| l.set_start(90));
+        assert_eq!(t.unsaved_edits(), ["b.mp4", "a.mp4"]);
+        t.cancel_save();
+        assert!(cancel.load(Ordering::Relaxed));
+        // An edit whose clip was deleted can't be saved any more.
+        std::fs::remove_file(&p[0].path).unwrap();
+        assert_eq!(t.unsaved_edits(), ["b.mp4"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

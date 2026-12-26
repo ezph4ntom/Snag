@@ -157,15 +157,45 @@ impl Library {
         }
     }
 
-    /// The live (unexpired) upload of this file, newest first.
-    pub fn upload_of(&self, path: &Path) -> Option<&UploadRecord> {
-        self.uploads.iter().rev().find(|u| u.path == path && !u.expired())
+    /// The live (unexpired) upload of this file, newest first. `size`: the
+    /// file's size now; a link made when it had another size shows the clip
+    /// as it was before it was overwritten, so it isn't this file's.
+    pub fn upload_of(&self, path: &Path, size: u64) -> Option<&UploadRecord> {
+        self.uploads.iter().rev().find(|u| u.path == path && !u.expired() && u.bytes == size)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::deletable;
+    use super::{Host, Library, UploadRecord, deletable, now};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_link_from_before_an_overwrite_is_not_the_clips_link() {
+        let record = |url: &str, bytes: u64, expires_at: Option<u64>| UploadRecord {
+            path: PathBuf::from("a.mp4"),
+            title: "a".into(),
+            host: Host::Streamable,
+            url: url.into(),
+            uploaded_at: now(),
+            expires_at,
+            bytes,
+        };
+        let mut lib = Library { uploads: vec![record("whole", 900, None)], ..Default::default() };
+        let link = |lib: &Library, size: u64| lib.upload_of(Path::new("a.mp4"), size).map(|u| u.url.clone());
+        assert_eq!(link(&lib, 900).as_deref(), Some("whole"));
+        assert_eq!(lib.upload_of(Path::new("b.mp4"), 900), None);
+        // Trimmed over the original: the old link no longer counts, a new
+        // upload does (also when the old one finished after it).
+        assert_eq!(link(&lib, 300), None);
+        lib.uploads.push(record("trimmed", 300, None));
+        lib.uploads.push(record("late", 900, None));
+        assert_eq!(link(&lib, 300).as_deref(), Some("trimmed"));
+        // The original back from the Recycle Bin: its own link again.
+        assert_eq!(link(&lib, 900).as_deref(), Some("late"));
+        lib.uploads.push(record("gone", 300, Some(1)));
+        assert_eq!(link(&lib, 300).as_deref(), Some("trimmed"));
+    }
 
     #[test]
     fn only_clips_in_the_library_folders_can_be_deleted() {

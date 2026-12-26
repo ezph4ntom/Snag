@@ -147,6 +147,14 @@ impl Waves {
         f(&self.shared.levels.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// Already read, with these RMS levels.
+    #[cfg(test)]
+    pub fn with_levels(rms: Vec<Vec<u8>>) -> Waves {
+        let shared = Arc::new(Shared::default());
+        *shared.rms.lock().unwrap() = rms;
+        Waves { shared, thread: None }
+    }
+
     /// Runs `f` with the average loudness (RMS) levels so far.
     pub fn with_rms<R>(&self, f: impl FnOnce(&[Vec<u8>]) -> R) -> R {
         f(&self.shared.rms.lock().unwrap_or_else(|e| e.into_inner()))

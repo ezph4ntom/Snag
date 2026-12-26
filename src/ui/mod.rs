@@ -163,8 +163,10 @@ struct App {
     about: about::About,
     /// "What's new" after an update (and from About).
     whats_new: whats_new::WhatsNew,
-    /// Closing was asked while uploads run: confirm first.
-    confirm_close: bool,
+    /// Closing the window (or updating) was asked while that would lose
+    /// something: confirm first.
+    confirm_close: Option<Leaving>,
+    /// Confirmed: it closes as soon as a save has stopped.
     close_anyway: bool,
     settings_tab: settings_tab::SettingsTab,
     live: live_tab::LiveTab,
@@ -348,7 +350,7 @@ pub fn run(args: UiArgs) -> Result<()> {
                     }
                     l
                 },
-                confirm_close: false,
+                confirm_close: None,
                 close_anyway: false,
                 updater: crate::update::Updater::new(pretend_version),
                 about: about::About::default(),
@@ -890,36 +892,50 @@ impl App {
         });
     }
 
+    /// What closing the window now would lose (None = nothing).
+    fn close_question(&self, leaving: Leaving) -> Option<CloseQuestion> {
+        close_question(leaving, &self.trimmer.unsaved_edits(), self.trimmer.saving(), self.library.uploading())
+    }
+
+    /// Asked before the window closes (or an update restarts Snag) while
+    /// something would be lost. Gone by itself once nothing would be.
     fn close_dialog(&mut self, ctx: &egui::Context) {
-        if !self.confirm_close {
+        let Some(leaving) = self.confirm_close else { return };
+        let Some(q) = self.close_question(leaving) else {
+            self.confirm_close = None;
             return;
-        }
-        let n = self.library.uploading();
-        if n == 0 {
-            self.confirm_close = false;
-            return;
-        }
+        };
         let c = self.shared.theme.colors.clone();
-        egui::Modal::new(egui::Id::unique("close-uploads")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.label(RichText::new("Uploads still running").family(crate::themes::brand_bold_family()).size(self.shared.theme.fonts.body + 3.0));
+        let (mut stay, mut leave) = (false, false);
+        let resp = egui::Modal::new(egui::Id::unique("close-window")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(RichText::new(q.title).family(crate::themes::brand_bold_family()).size(self.shared.theme.fonts.body + 3.0));
             ui.add_space(6.0);
-            let what = if n == 1 { "An upload is".to_string() } else { format!("{n} uploads are") };
-            ui.label(format!("{what} still in progress. Closing the window stops it (recording keeps going in the tray)."));
+            for line in &q.lines {
+                ui.label(line);
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new(q.after).color(c.text_dim.0));
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let keep = egui::Button::new(RichText::new("Keep uploading").color(c.accent_text.0)).fill(c.accent.0);
-                if ui.add(keep).clicked() {
-                    self.confirm_close = false;
-                }
-                if ui.button("Stop and close").clicked() {
-                    self.library.cancel_uploads();
-                    self.close_anyway = true;
-                    self.confirm_close = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                stay = ui.add(egui::Button::new(RichText::new(q.stay).color(c.accent_text.0)).fill(c.accent.0)).clicked();
+                leave = ui.button(q.leave).clicked();
             });
         });
+        if leave {
+            self.confirm_close = None;
+            match leaving {
+                Leaving::Close => {
+                    self.library.cancel_uploads();
+                    self.trimmer.cancel_save();
+                    self.close_anyway = true; // closes in `logic`
+                    ctx.request_repaint();
+                }
+                Leaving::Update => self.updater.start(),
+            }
+        } else if stay || resp.should_close() {
+            self.confirm_close = None;
+        }
     }
 
     /// The update button's text, `None` when there's no button.
@@ -1060,7 +1076,9 @@ impl eframe::App for App {
         self.save_if_due();
         self.flush_outbox();
         self.theme_hot_reload(ctx);
-        self.trimmer.poll_background(&self.shared.settings);
+        if self.trimmer.poll_background(&self.shared.settings) {
+            self.library.clips_changed();
+        }
         self.library.poll_background(ctx);
         self.updater.poll(self.shared.settings.ui.check_updates);
         match self.updater.next_check_in() {
@@ -1075,10 +1093,36 @@ impl eframe::App for App {
             self.toast = Some((t, Instant::now()));
             self.library.toasts.clear();
         }
-        // Closing the window would stop running uploads: ask first.
-        if ctx.input(|i| i.viewport().close_requested()) && self.library.uploading() > 0 && !self.close_anyway {
+        // Closing the window (or updating, which restarts Snag) would stop
+        // uploads and saves and lose unsaved edits: ask first.
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        let updating = self.updater.take_request();
+        if self.close_anyway {
+            // A save stops within a moment, and leaves no half-written file.
+            if !self.trimmer.saving() {
+                if !closing {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            } else {
+                if closing {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        } else if closing && self.close_question(Leaving::Close).is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm_close = true;
+            self.confirm_close = Some(Leaving::Close);
+            if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+                // Closed from the taskbar: show what's being asked.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        } else if updating {
+            if !self.updater.opens_page() && self.close_question(Leaving::Update).is_some() {
+                self.confirm_close = Some(Leaving::Update);
+            } else {
+                self.updater.start();
+            }
         }
         // UI size (Settings > Window).
         if (ctx.zoom_factor() - self.shared.settings.ui.scale).abs() > 0.001 {
@@ -1130,7 +1174,7 @@ impl eframe::App for App {
             let forward = i.pointer.button_pressed(egui::PointerButton::Extra2) || i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight);
             (back, forward)
         });
-        let dialog = self.confirm_close || self.trimmer.wants_clip_list() || self.whats_new.is_open() || self.library.modal_open();
+        let dialog = self.confirm_close.is_some() || self.trimmer.wants_clip_list() || self.whats_new.is_open() || self.library.modal_open();
         if self.trimmer.is_fullscreen() {
             if back {
                 self.trimmer.leave_fullscreen(&ctx);
@@ -1143,7 +1187,7 @@ impl eframe::App for App {
         // needs to ask something before closing.)
         if self.trimmer.is_fullscreen() {
             let editor_showing = self.tab == Tab::Clips && self.trimmer.showing();
-            if editor_showing && !self.confirm_close {
+            if editor_showing && self.confirm_close.is_none() {
                 egui::CentralPanel::default_margins()
                     .frame(egui::Frame::new().fill(Color32::BLACK))
                     .show(ui, |ui| self.trimmer.fullscreen_ui(ui, &mut self.shared));
@@ -1227,7 +1271,8 @@ impl eframe::App for App {
             });
         self.search = search;
         if start_update {
-            self.updater.start();
+            self.updater.request();
+            ctx.request_repaint();
         }
         if toggle_badge {
             self.shared.settings.ui.badge_minutes = !badge_minutes;
@@ -1333,4 +1378,82 @@ pub(crate) fn section(ui: &mut egui::Ui, shared: &Shared, title: &str, add: impl
 
 pub(crate) fn dim(shared: &Shared, text: impl Into<String>) -> RichText {
     RichText::new(text).color(shared.theme.colors.text_dim.0)
+}
+
+/// Why the window is about to go.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Leaving {
+    Close,
+    /// Installing an update restarts Snag.
+    Update,
+}
+
+/// The question before closing: what would be lost, and the two answers.
+#[derive(Debug, PartialEq)]
+struct CloseQuestion {
+    title: &'static str,
+    lines: Vec<String>,
+    after: &'static str,
+    stay: &'static str,
+    leave: &'static str,
+}
+
+/// `edits`: names of the clips with unsaved edits. None = nothing to lose.
+fn close_question(leaving: Leaving, edits: &[String], saving: bool, uploads: usize) -> Option<CloseQuestion> {
+    let mut lines = Vec::new();
+    match edits {
+        [] => {}
+        [one] => lines.push(format!("Your edit of {one} isn't saved.")),
+        [a, b] => lines.push(format!("Your edits of {a} and {b} aren't saved.")),
+        [a, b, rest @ ..] => lines.push(format!("Your edits of {a}, {b} and {} more aren't saved.", rest.len())),
+    }
+    if saving {
+        lines.push("A clip is still being saved.".into());
+    }
+    match uploads {
+        0 => {}
+        1 => lines.push("An upload is still in progress.".into()),
+        n => lines.push(format!("{n} uploads are still in progress.")),
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let (after, leave) = match (leaving, edits.is_empty()) {
+        (Leaving::Close, false) => ("Closing the window loses this. Recording keeps going in the tray.", "Close without saving"),
+        (Leaving::Close, true) => ("Closing the window stops it. Recording keeps going in the tray.", "Stop and close"),
+        (Leaving::Update, false) => ("Updating restarts Snag, which loses this.", "Update without saving"),
+        (Leaving::Update, true) => ("Updating restarts Snag, which stops it.", "Update anyway"),
+    };
+    let (title, stay) = if !edits.is_empty() {
+        ("Unsaved edits", "Keep editing")
+    } else if saving {
+        ("Still saving", "Keep saving")
+    } else {
+        ("Uploads still running", "Keep uploading")
+    };
+    Some(CloseQuestion { title, lines, after, stay, leave })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_asks_only_when_something_would_be_lost() {
+        let names = |n: usize| (0..n).map(|i| format!("{i}.mp4")).collect::<Vec<_>>();
+        assert_eq!(close_question(Leaving::Close, &[], false, 0), None);
+        assert_eq!(close_question(Leaving::Update, &[], false, 0), None);
+        let q = close_question(Leaving::Close, &names(1), false, 0).unwrap();
+        assert_eq!((q.title, q.leave), ("Unsaved edits", "Close without saving"));
+        assert_eq!(q.lines, ["Your edit of 0.mp4 isn't saved."]);
+        let q = close_question(Leaving::Close, &names(4), true, 2).unwrap();
+        assert_eq!(
+            q.lines,
+            ["Your edits of 0.mp4, 1.mp4 and 2 more aren't saved.", "A clip is still being saved.", "2 uploads are still in progress."]
+        );
+        let q = close_question(Leaving::Close, &[], true, 1).unwrap();
+        assert_eq!((q.title, q.stay, q.leave), ("Still saving", "Keep saving", "Stop and close"));
+        let q = close_question(Leaving::Update, &[], false, 1).unwrap();
+        assert_eq!((q.title, q.leave), ("Uploads still running", "Update anyway"));
+    }
 }

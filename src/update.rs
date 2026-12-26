@@ -280,6 +280,8 @@ enum Msg {
 pub struct Updater {
     latest: Option<Release>,
     busy: Option<mpsc::Receiver<Msg>>,
+    /// An update button was pressed (see `request`).
+    requested: bool,
     downloading: bool,
     installing: bool,
     error: Option<String>,
@@ -301,6 +303,7 @@ impl Updater {
         Self {
             latest: cache.release,
             busy: None,
+            requested: false,
             downloading: false,
             installing: false,
             error: None,
@@ -423,7 +426,7 @@ impl Updater {
         }
     }
 
-    /// The title bar button was clicked.
+    /// Downloads and installs it (or opens its page).
     pub fn start(&mut self) {
         let Some(release) = self.available().cloned() else { return };
         if self.downloading || self.installing {
@@ -449,6 +452,17 @@ impl Updater {
             let _ = tx.send(Msg::Downloaded(download(&asset, &progress).map_err(|e| format!("{e:#}"))));
         });
         self.busy = Some(rx);
+    }
+
+    /// An update button was pressed: the window starts it (it may have
+    /// something to ask first).
+    pub fn request(&mut self) {
+        self.requested = true;
+    }
+
+    /// Whether an update button was pressed since the last time.
+    pub fn take_request(&mut self) -> bool {
+        std::mem::take(&mut self.requested)
     }
 
     /// Clicking opens the release page instead of installing.

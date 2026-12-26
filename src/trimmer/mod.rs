@@ -501,7 +501,7 @@ fn precise_kbps(probe: &ClipProbe, hevc: bool) -> u32 {
 }
 
 /// Writes frames `start..=end` of `probe`'s clip to `out` (an mp4). Returns
-/// how many frames it wrote.
+/// how many frames it wrote; an error if some are missing (a damaged clip).
 fn cut(
     probe: &ClipProbe,
     start: usize,
@@ -515,6 +515,9 @@ fn cut(
     let src = &probe.path;
     let start = effective_start(probe, start, mode);
     let mut frames = end - start + 1;
+    // Frames there must be at the least (a clip whose frame rate varies can
+    // have fewer here than its average says).
+    let mut least = frames;
     let half = probe.frame_duration() / 2.0;
     let mut cmd = std::process::Command::new(crate::paths::ffmpeg_exe());
     cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
@@ -560,6 +563,8 @@ fn cut(
                     let (w, h) = (f.width, f.height);
                     let seconds = frames as f64 / probe.fps.max(1.0);
                     frames = ((seconds * f.fps as f64).round() as usize).max(1);
+                    let real = probe.time_of(end) + probe.frame_duration() - probe.time_of(start);
+                    least = frames.min((real * f.fps as f64) as usize);
                     if let Sound::Mix(mix) = sound {
                         cmd.args(["-filter_complex", &mix.filter(probe)]);
                     } else if probe.audio_tracks < f.audio_tracks {
@@ -593,7 +598,48 @@ fn cut(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     run(cmd, frames, progress, cancel)?;
-    Ok(frames)
+    // ffmpeg calls it a success when a damaged clip has nothing there, and
+    // leaves a file without a picture: never pass that off as saved.
+    let written = frames_in(out);
+    let shown = || {
+        // (`least` counts frames of the output, which can have another rate.)
+        let hidden = hidden_frames(src) * least / (end - start + 1);
+        written > 0 && enough_frames(written, least.saturating_sub(hidden))
+    };
+    if !enough_frames(written, least) && !shown() {
+        log::warn!("{}: only {written} of {least} frames could be read from frame {start} on", src.display());
+        if written == 0 {
+            bail!("this part of the video can't be read");
+        }
+        let readable = probe.time_of(start) + written as f64 / least as f64 * (probe.time_of(end) - probe.time_of(start));
+        bail!("the video is damaged after {}:{:02}", readable as u64 / 60, readable as u64 % 60);
+    }
+    Ok(written)
+}
+
+/// How many video frames the file has (0 if it can't be read).
+fn frames_in(path: &Path) -> usize {
+    if let Some(packets) = mp4index::video_packets(path) {
+        return packets.len();
+    }
+    ffprobe(path, &["-select_streams", "v:0", "-show_entries", "packet=flags"])
+        .ok()
+        .and_then(|json| json["packets"].as_array().map(Vec::len))
+        .unwrap_or(0)
+}
+
+/// How many frames the file says not to show: a clip cut by another program
+/// without re-encoding keeps the ones before its first picture.
+fn hidden_frames(path: &Path) -> usize {
+    let flags = ffprobe(path, &["-select_streams", "v:0", "-show_entries", "packet=flags"]);
+    let hidden = |p: &&serde_json::Value| p["flags"].as_str().is_some_and(|f| f.contains('D'));
+    flags.ok().and_then(|json| json["packets"].as_array().map(|p| p.iter().filter(hidden).count())).unwrap_or(0)
+}
+
+/// Whether `written` frames are all that was asked for, give or take a few
+/// (a clip not made by Snag can miss some around a cut).
+fn enough_frames(written: usize, wanted: usize) -> bool {
+    written > 0 && written + (wanted / 20).clamp(2, 30) >= wanted
 }
 
 /// When a file's video starts, and when the file starts (its earliest
@@ -904,6 +950,10 @@ fn join(job: &EditJob, total: usize, progress: &dyn Fn(usize, usize, f32), cance
     }
     cmd.args(["-movflags", "+faststart", "-f", "mp4"]).arg(&out).stdout(Stdio::piped()).stderr(Stdio::piped());
     run(cmd, total, &|_| {}, cancel)?;
+    let (written, wanted) = (frames_in(&out), timing.iter().map(|t| t.0).sum());
+    if !enough_frames(written, wanted) {
+        bail!("only {written} of {wanted} frames could be joined");
+    }
     // Dated like the first clip, as a trim is (the name carries its date too).
     finish(&out, &final_path, ClipTimes::of(&first.path))?;
     Ok(final_path)
@@ -942,6 +992,15 @@ impl ClipTimes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_without_its_pictures_is_no_save() {
+        assert!(!enough_frames(0, 1) && !enough_frames(0, 600));
+        assert!(enough_frames(1, 1) && enough_frames(600, 600));
+        // A few missing at a cut are fine, a missing part isn't.
+        assert!(enough_frames(598, 600) && enough_frames(8, 10));
+        assert!(!enough_frames(7, 10) && !enough_frames(500, 600) && !enough_frames(35_900, 36_000));
+    }
 
     fn probe_with(keys: Vec<usize>, n: usize) -> ClipProbe {
         ClipProbe {

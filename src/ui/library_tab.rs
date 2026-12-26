@@ -268,7 +268,10 @@ impl LibraryTab {
     pub fn poll_background(&mut self, ctx: &egui::Context) {
         for rec in self.uploader.poll() {
             ctx.copy_text(rec.url.clone());
-            self.toasts.push(format!("Uploaded to {}. Link copied: {}", rec.host.name(), rec.url));
+            // Overwritten while it was uploading: the link has the old version.
+            let old = std::fs::metadata(&rec.path).is_ok_and(|m| m.len() != rec.bytes);
+            let note = if old { " (the version from before you overwrote the clip)" } else { "" };
+            self.toasts.push(format!("Uploaded to {}{note}. Link copied: {}", rec.host.name(), rec.url));
             self.copied = Some((rec.url.clone(), Instant::now()));
             // Keep a picture of it now, in case the clip is deleted soon.
             self.ask_upload_picture(upload_key(&rec.url), rec.path.clone(), rec.url.clone());
@@ -322,6 +325,11 @@ impl LibraryTab {
         self.thumbs.remove(&key);
         self.thumb_ident.remove(&key);
         let _ = std::fs::remove_file(upload_picture_path(url));
+    }
+
+    /// A clip was saved: the list is read again right away.
+    pub fn clips_changed(&mut self) {
+        self.last_scan = None;
     }
 
     pub fn uploading(&self) -> usize {
@@ -1072,7 +1080,7 @@ impl LibraryTab {
         if self.delete_key && resp.has_focus() {
             actions.push(Action::Delete(path.clone()));
         }
-        let upload = self.store.upload_of(&path).cloned();
+        let upload = self.store.upload_of(&path, ident.1).cloned();
         let menu = ClipMenu {
             favorite,
             upload: upload.as_ref(),
@@ -1109,7 +1117,7 @@ impl LibraryTab {
         let (free_l, free_r) = (sub_right + 8.0, trim_rect.left() - 8.0);
         let x = if free_r - free_l >= 86.0 { (free_l + free_r) / 2.0 } else { row.center().x };
         let btn_rect = Rect::from_center_size(pos2(x, row.center().y), vec2(86.0, 22.0));
-        let upload = self.store.upload_of(&path).cloned();
+        let upload = self.store.upload_of(&path, size).cloned();
         self.upload_widget(ui, shared, btn_rect, &path, size, seconds, upload.as_ref(), actions);
     }
 
@@ -1140,7 +1148,7 @@ impl LibraryTab {
             fmt_bytes(clip.size)
         );
         let size = clip.size;
-        let upload = self.store.upload_of(&path).cloned();
+        let upload = self.store.upload_of(&path, size).cloned();
 
         let row = Rect::from_min_size(ui.cursor().min, vec2(w, LIST_ROW_H));
         if ui.rect_contains_pointer(row) {
@@ -1420,6 +1428,8 @@ impl LibraryTab {
         let mut clear_expired = false;
         let mut copy = None;
         let mut ask_picture = Vec::new();
+        // The clips' sizes now: an upload of another size is an older version.
+        let sizes: HashMap<&Path, u64> = self.clips.iter().map(|c| (c.path.as_path(), c.size)).collect();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(ui.available_width().min(980.0));
             ui.horizontal(|ui| {
@@ -1480,7 +1490,14 @@ impl LibraryTab {
                                     Some(s) if s < 86_400 => c.warning.0,
                                     _ => c.text_dim.0,
                                 };
-                                ui.label(RichText::new(u.expiry_text()).color(color).small());
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(u.expiry_text()).color(color).small());
+                                    if sizes.get(u.path.as_path()).is_some_and(|size| *size != u.bytes) {
+                                        ui.label(dim(shared, "·").small());
+                                        ui.label(RichText::new("Older version").color(c.warning.0).small())
+                                            .on_hover_text("The clip was overwritten after this upload. The link still shows it as it was before; upload the clip again to share the new version.");
+                                    }
+                                });
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.button("Forget").on_hover_text("Remove from this list (the upload itself stays online until it expires)").clicked() {

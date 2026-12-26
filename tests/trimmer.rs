@@ -643,6 +643,61 @@ fn the_graphics_card_takes_over_frame_for_frame() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+#[ignore = "needs ffmpeg and ~10 seconds; run with --ignored"]
+fn a_damaged_clip_is_never_saved_without_its_picture() {
+    let root = std::env::temp_dir().join(format!("snag-damaged-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let whole = record_clip(&root, "session", 640, 360);
+    let bytes = std::fs::read(&whole).unwrap();
+    // A download that stopped halfway: the list of frames is all there
+    // (it comes first), the second half of the pictures isn't.
+    let half = root.join("half.mp4");
+    std::fs::write(&half, &bytes[..bytes.len() / 2]).unwrap();
+    let p = probe(&half).unwrap();
+    let n = p.frame_count();
+    assert!(n >= 230, "{n} frames");
+    let encoder = snag::encode::detect::probe_all().iter().find(|p| p.works).unwrap().kind;
+    let cancel = AtomicBool::new(false);
+    let files = || std::fs::read_dir(&root).unwrap().flatten().filter(|f| f.path().is_file()).count();
+    let before = files();
+    for mode in [TrimMode::Fast, TrimMode::Precise] {
+        let job = |start, end, output| TrimJob { start, end, mode, output, encoder, hevc_ok: false, mix: Mix::default() };
+        // The missing part, then a part that's only half there.
+        for (start, says) in [(n - 50, "can't be read"), (10, "is damaged after 0:0")] {
+            for output in [Output::NewFile, Output::Overwrite] {
+                let e = format!("{:#}", trim(&p, &job(start, n - 1, output), &|_| {}, &cancel).unwrap_err());
+                assert!(e.contains(says), "{mode:?} from {start}: {e}");
+            }
+        }
+        let pieces = vec![Piece::whole(Arc::new(p.clone())), Piece::whole(Arc::new(probe(&whole).unwrap()))];
+        let edit = EditJob { pieces, mode, separate: false, encoder, hevc_ok: false, mix: Mix::default() };
+        assert!(export(&edit, &|_| {}, &cancel).is_err(), "{mode:?}: joined");
+        // Nothing was written or left behind; the clip is as it was.
+        assert_eq!(files(), before, "{mode:?}");
+        assert_eq!(std::fs::read(&half).unwrap(), &bytes[..bytes.len() / 2]);
+        assert_eq!(take_out_of_recycle_bin(&half), 0);
+        // What's there can still be saved.
+        let good = trim(&p, &job(0, 60, Output::NewFile), &|_| {}, &cancel).unwrap();
+        assert!(probe(&good).unwrap().frame_count() >= 60);
+        std::fs::remove_file(good).unwrap();
+    }
+    // A clip another program cut between two keyframes hides the frames
+    // before the cut: it isn't damaged.
+    let cut = root.join("cut.mp4");
+    let mut cmd = std::process::Command::new(snag::paths::ffmpeg_exe());
+    cmd.args(["-v", "error", "-nostdin", "-ss", "1.5", "-i"]).arg(&whole).args(["-map", "0", "-c", "copy"]).arg(&cut);
+    assert!(cmd.status().unwrap().success());
+    let p = probe(&cut).unwrap();
+    for mode in [TrimMode::Fast, TrimMode::Precise] {
+        let job = TrimJob { start: 0, end: p.frame_count() - 1, mode, output: Output::NewFile, encoder, hevc_ok: false, mix: Mix::default() };
+        let out = trim(&p, &job, &|_| {}, &cancel).unwrap();
+        assert!(probe(&out).unwrap().frame_count() >= 140, "{mode:?}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// How many files deleted from `path` are in the Recycle Bin; takes them out
 /// for good (only those: `path` is this test's own).
 fn take_out_of_recycle_bin(path: &std::path::Path) -> usize {

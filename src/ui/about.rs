@@ -92,7 +92,8 @@ fn status_line(ui: &mut egui::Ui, shared: &Shared, updater: &mut Updater) {
                 let label = if updater.opens_page() { "Open download page" } else { "Update now" };
                 let b = egui::Button::new(RichText::new(label).color(c.accent_text.0)).fill(c.accent.0);
                 if ui.add(b).clicked() {
-                    updater.start();
+                    updater.request();
+                    ui.ctx().request_repaint();
                 }
             });
             return;
